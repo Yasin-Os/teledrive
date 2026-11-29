@@ -791,8 +791,8 @@ fun HomeContent(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                DownloadTransferBarItem(
-                                    transfersFlow = transfersFlow, onClick = { showDownloadPopup = true }
+                                UploadTransferBarItem(
+                                    transfersFlow = transfersFlow, onClick = { showUploadPopup = true }
                                 )
 
                                 Surface(
@@ -816,8 +816,8 @@ fun HomeContent(
                                     }
                                 }
 
-                                UploadTransferBarItem(
-                                    transfersFlow = transfersFlow, onClick = { showUploadPopup = true }
+                                DownloadTransferBarItem(
+                                    transfersFlow = transfersFlow, onClick = { showDownloadPopup = true }
                                 )
                             }
                         } else {
