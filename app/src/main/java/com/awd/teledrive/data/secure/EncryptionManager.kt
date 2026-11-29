@@ -75,7 +75,10 @@ class EncryptionManager @Inject constructor() {
             0x02
         )
         private const val NONCE_PREFIX_LENGTH_BYTE = 8
-        private const val DEFAULT_CHUNK_SIZE = 64 * 1024
+        // P1-1: 256 KB chunks — fewer GCM ops per GB, still inside
+        // the 1 KB-1 MB range decryptFile accepts. The size is stored
+        // in each file's header, so old 64 KB files still decrypt.
+        private const val DEFAULT_CHUNK_SIZE = 256 * 1024
         private const val MIN_CHUNK_SIZE = 1024
         private const val MAX_CHUNK_SIZE = 1024 * 1024
 

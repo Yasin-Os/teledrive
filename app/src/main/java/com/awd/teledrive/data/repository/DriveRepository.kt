@@ -48,6 +48,8 @@ import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -2057,6 +2059,10 @@ class DriveRepository @Inject constructor(
         // হবে না; thumbnailFileId সংরক্ষিত থাকে বলে ব্যবহারকারী কোনো
         // ফাইলে ট্যাপ করলে তখন ডাউনলোড হবে (downloadForPreview)।
         val autoDownloadThumbnails = settingsRepository.isThumbnailAutoDownloadEnabled.value
+        // P0-1: while a user download is active, skip new thumbnail
+        // downloads so they stop eating the download's bandwidth.
+        // The next sync pass picks the thumbnails up again.
+        val thumbnailsPaused = autoDownloadThumbnails && transferRepository.hasActiveUserDownload()
         
         if (content is TdApi.MessageText && (chatId == savedMessagesChatId || chatId == legacySavedMessagesId)) {
             val text = content.text.text
@@ -2112,11 +2118,15 @@ class DriveRepository @Inject constructor(
                 val docFile = content.document.document
                 val thumb = content.document.thumbnail
 
-                if (autoDownloadThumbnails && thumb != null && thumb.file.local.path.isEmpty() && thumb.file.local.canBeDownloaded) {
-                    telegramClient.send(TdApi.DownloadFile(thumb.file.id, 32, 0, 0, false))
-                } else if (autoDownloadThumbnails && thumb == null && !isEncrypted && mimeType.startsWith("image/") && docFile.local.path.isEmpty() && docFile.expectedSize < 15 * 1024 * 1024L) {
-                    telegramClient.send(TdApi.DownloadFile(docFile.id, 16, 0, 0, false))
+                if (autoDownloadThumbnails && !thumbnailsPaused && thumb != null && thumb.file.local.path.isEmpty() && thumb.file.local.canBeDownloaded) {
+                    telegramClient.send(TdApi.DownloadFile(thumb.file.id, 1, 0, 0, false))
                 }
+                // P0-1: thumbnail-less images under 15 MB used to download
+                // the WHOLE file here just to show a thumbnail. Removed:
+                // the file is now downloaded only when the user taps it
+                // (preview), so browsing the library no longer eats
+                // download bandwidth. Trade-off: such images show no
+                // thumbnail until first opened.
 
                 DriveItemEntity(
                     message.id, cleanName, docFile.expectedSize, mimeType, docFile.id, chatId, false,
@@ -2140,8 +2150,8 @@ class DriveRepository @Inject constructor(
                 val sizes = content.photo.sizes
                 val thumb = sizes.firstOrNull()
                 val full = sizes.lastOrNull()?.photo
-                if (autoDownloadThumbnails && thumb != null && thumb.photo.local.path.isEmpty() && thumb.photo.local.canBeDownloaded) {
-                    telegramClient.send(TdApi.DownloadFile(thumb.photo.id, 32, 0, 0, false))
+                if (autoDownloadThumbnails && !thumbnailsPaused && thumb != null && thumb.photo.local.path.isEmpty() && thumb.photo.local.canBeDownloaded) {
+                    telegramClient.send(TdApi.DownloadFile(thumb.photo.id, 1, 0, 0, false))
                 }
                 DriveItemEntity(
                     message.id, "Photo_${message.id}.jpg", full?.expectedSize ?: 0L, "image/jpeg", full?.id ?: 0, chatId, false,
@@ -2163,8 +2173,8 @@ class DriveRepository @Inject constructor(
                 val cleanName = cleanEncryptedFileName(splitInfo?.originalName ?: content.video.fileName)
                 val mimeType = if (content.video.mimeType == "application/octet-stream") FileUtils.getMimeType(cleanName) else content.video.mimeType
                 val thumb = content.video.thumbnail
-                if (autoDownloadThumbnails && thumb != null && thumb.file.local.path.isEmpty() && thumb.file.local.canBeDownloaded) {
-                    telegramClient.send(TdApi.DownloadFile(thumb.file.id, 32, 0, 0, false))
+                if (autoDownloadThumbnails && !thumbnailsPaused && thumb != null && thumb.file.local.path.isEmpty() && thumb.file.local.canBeDownloaded) {
+                    telegramClient.send(TdApi.DownloadFile(thumb.file.id, 1, 0, 0, false))
                 }
                 DriveItemEntity(
                     message.id, cleanName, content.video.video.expectedSize, mimeType, content.video.video.id, chatId, false,
@@ -2205,8 +2215,8 @@ class DriveRepository @Inject constructor(
                 val caption = content.caption.text
                 val isEncrypted = caption.contains("[ENC]") || isSecureFolder
                 val thumb = content.animation.thumbnail
-                if (autoDownloadThumbnails && thumb != null && thumb.file.local.path.isEmpty() && thumb.file.local.canBeDownloaded) {
-                    telegramClient.send(TdApi.DownloadFile(thumb.file.id, 32, 0, 0, false))
+                if (autoDownloadThumbnails && !thumbnailsPaused && thumb != null && thumb.file.local.path.isEmpty() && thumb.file.local.canBeDownloaded) {
+                    telegramClient.send(TdApi.DownloadFile(thumb.file.id, 1, 0, 0, false))
                 }
                 DriveItemEntity(
                     message.id, cleanEncryptedFileName("Animation_${message.id}.mp4"), content.animation.animation.expectedSize, "video/mp4", content.animation.animation.id, chatId, false,
@@ -2290,7 +2300,7 @@ class DriveRepository @Inject constructor(
                     transferRepository.addTransfer(0, placeholderId, cleanName, false, sourceFile.length(), status = context.getString(R.string.splitting_file, ""))
                     try {
                         val parts = FileUtils.splitFile(context, sourceFile) { progress ->
-                            transferRepository.updateTransferManual(placeholderId, progress, context.getString(R.string.splitting_file_perc, (progress * 100).toInt()))
+                            transferRepository.updateTransferManual(placeholderId, progress, context.getString(R.string.splitting_file_perc, (progress * 100).toInt()), throttled = true)
                         }
                         transferRepository.removeTransfer(placeholderId)
                         val groupId = FileUtils.generateSplitGroupId()
@@ -2369,7 +2379,11 @@ class DriveRepository @Inject constructor(
                     while (opts.outWidth / sampleSize > 280 || opts.outHeight / sampleSize > 280) sampleSize *= 2
                     BitmapFactory.decodeFile(sourceFile.absolutePath, BitmapFactory.Options().apply { inSampleSize = sampleSize })
                 }
-                mime.startsWith("video/") -> {
+                // P1-1: skip the video-frame extraction for very large
+                // videos — seeking + decoding a frame can take seconds
+                // and it blocks the upload from starting. Large videos
+                // simply upload without a thumbnail.
+                mime.startsWith("video/") && sourceFile.length() <= 500L * 1024L * 1024L -> {
                     val retriever = MediaMetadataRetriever()
                     retriever.setDataSource(sourceFile.absolutePath)
                     val frame = retriever.getFrameAtTime(500_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC) ?: retriever.frameAtTime
@@ -2832,35 +2846,57 @@ class DriveRepository @Inject constructor(
         }
 
         startTransferService()
-        val downloaded = mutableListOf<File>()
         val tempDecrypted = mutableListOf<File>()
+        // P0-3: download the parts in parallel instead of one after
+        // another. Each part still goes through enqueueTransfer, so the
+        // download semaphore (4 slots) caps the real concurrency.
+        // awaitAll keeps the merged order identical to the sequential
+        // version, and a failure in any part aborts the whole file,
+        // exactly as before.
+        val failures = mutableListOf<Pair<Int, String>>()
         try {
-            for (part in orderedParts) {
-                val partFile = downloadSplitPart(part) ?: run {
-                    withContext(Dispatchers.Main) {
-                        Toast.makeText(context, "অংশ ${part.partIndex + 1}/$totalParts ডাউনলোড ব্যর্থ হয়েছে", Toast.LENGTH_LONG).show()
-                    }
-                    return
-                }
-                if (isEncrypted && dek != null) {
-                    // Each part was encrypted on its own (own fileSalt/noncePrefix),
-                    // so decrypt part by part before merging.
-                    val plainPart = File(targetDir, "dec_${System.nanoTime()}_${part.partIndex}.tmp")
-                    try {
-                        encryptionManager.decryptFile(partFile, plainPart, dek) {}
-                    } catch (e: Exception) {
-                        Log.w("DriveRepo", "Split download: decrypt failed for part ${part.partIndex}", e)
-                        plainPart.delete()
-                        withContext(Dispatchers.Main) {
-                            Toast.makeText(context, "ফাইলটি খোলা যায়নি — পাসওয়ার্ড যাচাই করুন", Toast.LENGTH_LONG).show()
+            val downloaded: List<File> = coroutineScope {
+                orderedParts.map { part ->
+                    async {
+                        val partFile = try {
+                            downloadSplitPart(part)
+                        } catch (e: Exception) {
+                            Log.w("DriveRepo", "Split download: part ${part.partIndex} failed", e)
+                            null
+                        } ?: run {
+                            synchronized(failures) { failures.add(part.partIndex to "download") }
+                            return@async null
                         }
-                        return
+                        if (isEncrypted && dek != null) {
+                            // Each part was encrypted on its own (own fileSalt/noncePrefix),
+                            // so decrypt part by part before merging.
+                            val plainPart = File(targetDir, "dec_${System.nanoTime()}_${part.partIndex}.tmp")
+                            try {
+                                encryptionManager.decryptFile(partFile, plainPart, dek) {}
+                            } catch (e: Exception) {
+                                Log.w("DriveRepo", "Split download: decrypt failed for part ${part.partIndex}", e)
+                                plainPart.delete()
+                                synchronized(failures) { failures.add(part.partIndex to "decrypt") }
+                                return@async null
+                            }
+                            synchronized(tempDecrypted) { tempDecrypted.add(plainPart) }
+                            plainPart
+                        } else {
+                            partFile
+                        }
                     }
-                    tempDecrypted.add(plainPart)
-                    downloaded.add(plainPart)
-                } else {
-                    downloaded.add(partFile)
+                }.awaitAll().filterNotNull()
+            }
+            if (failures.isNotEmpty()) {
+                val (failedIndex, failedKind) = failures.sortedBy { it.first }.first()
+                withContext(Dispatchers.Main) {
+                    if (failedKind == "decrypt") {
+                        Toast.makeText(context, "ফাইলটি খোলা যায়নি — পাসওয়ার্ড যাচাই করুন", Toast.LENGTH_LONG).show()
+                    } else {
+                        Toast.makeText(context, "অংশ ${failedIndex + 1}/$totalParts ডাউনলোড ব্যর্থ হয়েছে", Toast.LENGTH_LONG).show()
+                    }
                 }
+                return
             }
             // mergeFiles truncates the target first (M35), so a stale
             // larger file from an earlier attempt cannot corrupt this one.
@@ -2929,6 +2965,7 @@ class DriveRepository @Inject constructor(
 
     fun downloadForPreview(messageId: Long, chatId: Long, fileName: String) {
         scope.launch {
+            startTransferService()
             val cachedEntity = driveDao.getItemById(messageId, chatId)
             if (verifyOfflinePath(cachedEntity?.localPath) != null) return@launch
 
@@ -2939,7 +2976,21 @@ class DriveRepository @Inject constructor(
             }
 
             if (cachedEntity != null && cachedEntity.telegramFileId != 0) {
-                telegramClient.send(TdApi.DownloadFile(cachedEntity.telegramFileId, 32, 0, 0, false))
+                // P1-2: route preview downloads through the transfer
+                // manager (priority 16, below user downloads) so they
+                // stay inside the 4 download slots, can pause/cancel,
+                // and show progress — instead of a raw DownloadFile
+                // that fought user downloads invisibly.
+                transferRepository.enqueueTransfer(
+                    fileId = cachedEntity.telegramFileId,
+                    remoteUniqueId = cachedEntity.remoteUniqueId ?: "dl_${cachedEntity.telegramFileId}",
+                    fileName = fileName,
+                    isDownload = true,
+                    totalSize = cachedEntity.size,
+                    localPath = null
+                ) {
+                    telegramClient.send(TdApi.DownloadFile(cachedEntity.telegramFileId, 16, 0, 0, false))
+                }
                 return@launch
             }
 
@@ -2950,7 +3001,16 @@ class DriveRepository @Inject constructor(
                         if (file.local.isDownloadingCompleted && file.local.path.isNotEmpty()) {
                             scope.launch { driveDao.updateLocalPath(file.id, file.local.path) }
                         } else {
-                            telegramClient.send(TdApi.DownloadFile(file.id, 32, 0, 0, false))
+                            transferRepository.enqueueTransfer(
+                                fileId = file.id,
+                                remoteUniqueId = file.remote.uniqueId.ifEmpty { "dl_${file.id}" },
+                                fileName = fileName,
+                                isDownload = true,
+                                totalSize = file.expectedSize.takeIf { it > 0 } ?: file.size,
+                                localPath = null
+                            ) {
+                                telegramClient.send(TdApi.DownloadFile(file.id, 16, 0, 0, false))
+                            }
                         }
                     }
                 }

@@ -20,6 +20,7 @@ import com.awd.teledrive.data.secure.SecureSettings
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -71,6 +72,14 @@ class TransferRepository @Inject constructor(
     private val pausedIds = ConcurrentHashMap.newKeySet<String>()
     private val lastEmitTime = ConcurrentHashMap<String, Long>()
 
+    // P1-3: stall watchdog — last time each transfer made progress, and
+    // last time it was re-issued after stalling. The collector updates
+    // these when downloaded/uploaded bytes grow; the watchdog re-issues
+    // transfers that made no progress for 3 minutes.
+    private val lastProgressAt = ConcurrentHashMap<String, Long>()
+    private val lastProgressSize = ConcurrentHashMap<String, Long>()
+    private val lastStallRetryAt = ConcurrentHashMap<String, Long>()
+
     // M34: every Room write for transfers runs through this
     // single-threaded dispatcher, in launch order. Independent
     // scope.launch calls could reorder — a deleteTransfer running
@@ -91,6 +100,15 @@ class TransferRepository @Inject constructor(
     private fun publishState() {
         _transfers.value = HashMap(activeMap)
     }
+
+    /**
+     * P0-1: true while a user download is actively running (queued or
+     * downloading, not paused). Thumbnail downloads check this so they
+     * stop competing for bandwidth during a real download; the
+     * thumbnails are picked up again on the next sync.
+     */
+    fun hasActiveUserDownload(): Boolean =
+        activeMap.values.any { it.isDownload && it.status != Status.PAUSED }
 
     // P1-7: transfer persistence — in-memory map-এর পাশাপাশি Room
     // `transfers` টেবিলেও লেখা হয়, যাতে প্রসেস মারা গেলেও transfer
@@ -210,6 +228,12 @@ class TransferRepository @Inject constructor(
                     val done = if (isDownload) file.local.isDownloadingCompleted else file.remote.isUploadingCompleted
                     val totalSize = if (file.expectedSize > 0L) file.expectedSize else (if (file.size > 0L) file.size else currentInfo.totalSize)
                     val currentSize = if (isDownload) file.local.downloadedSize else file.remote.uploadedSize
+                    // P1-3: record progress for the stall watchdog.
+                    val prevSize = lastProgressSize[key] ?: 0L
+                    if (currentSize > prevSize) {
+                        lastProgressSize[key] = currentSize
+                        lastProgressAt[key] = System.currentTimeMillis()
+                    }
                     val progress = if (done) 1.0f else (if (totalSize > 0L) (currentSize.toFloat() / totalSize.toFloat()).coerceIn(0.01f, 0.99f) else 0.01f)
                     val isEffectivelyCompleted = done || (totalSize > 0L && currentSize >= totalSize && (!isDownload || localPath.isNotEmpty()))
 
@@ -251,6 +275,47 @@ class TransferRepository @Inject constructor(
                 }
             }
         }
+
+        // P1-3: stall watchdog. Every minute, re-issue any download/upload
+        // that made no progress for 3 minutes — TDLib resumes from the
+        // local partial file, so no bytes are lost and nothing is
+        // re-downloaded from scratch. The user sees a "stuck — retrying"
+        // toast. Queued transfers are skipped (no block running yet);
+        // paused ones are skipped too. A transfer is re-issued at most
+        // once per 3 minutes, so a dead network does not spam TDLib.
+        scope.launch {
+            while (true) {
+                delay(60_000L)
+                try {
+                    val now = System.currentTimeMillis()
+                    for ((key, info) in activeMap) {
+                        if (info.fileId == 0) continue
+                        if (info.status != Status.DOWNLOADING && info.status != Status.UPLOADING) continue
+                        if (pausedIds.contains(key)) continue
+                        val lastAt = lastProgressAt[key] ?: continue
+                        if (now - lastAt < 3 * 60 * 1000L) continue
+                        val lastRetry = lastStallRetryAt[key] ?: 0L
+                        if (now - lastRetry < 3 * 60 * 1000L) continue
+                        lastStallRetryAt[key] = now
+                        if (info.isDownload) {
+                            telegramClient.send(TdApi.DownloadFile(info.fileId, 32, 0, 0, false))
+                        } else {
+                            val path = info.localPath
+                            if (path.isNullOrEmpty() || !File(path).exists()) continue
+                            telegramClient.send(TdApi.PreliminaryUploadFile(TdApi.InputFileLocal(path), TdApi.FileTypeDocument(), 32))
+                        }
+                        Log.w("TransferRepo", "Stalled transfer re-issued: ${info.fileName} ($key)")
+                        withContext(Dispatchers.Main) {
+                            Toast.makeText(context, context.getString(R.string.transfer_stalled_retrying), Toast.LENGTH_LONG).show()
+                        }
+                    }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.e("TransferRepo", "Stall watchdog failed", e)
+                }
+            }
+        }
     }
 
     fun completeAndCleanupTransfer(key: String, uniqueId: String = "", fileId: Int = 0, success: Boolean = true) {
@@ -280,6 +345,14 @@ class TransferRepository @Inject constructor(
         lastEmitTime.remove(key)
         lastPersistTime.remove(key)
         if (uniqueId.isNotEmpty()) lastPersistTime.remove(uniqueId)
+        lastProgressAt.remove(key)
+        lastProgressSize.remove(key)
+        lastStallRetryAt.remove(key)
+        if (uniqueId.isNotEmpty()) {
+            lastProgressAt.remove(uniqueId)
+            lastProgressSize.remove(uniqueId)
+            lastStallRetryAt.remove(uniqueId)
+        }
 
         completionDeferreds.remove(key)?.complete(success)
         if (uniqueId.isNotEmpty()) completionDeferreds.remove(uniqueId)?.complete(success)
@@ -328,6 +401,8 @@ class TransferRepository @Inject constructor(
 
         completionDeferreds.putIfAbsent(key, CompletableDeferred())
         activeMap[key] = info
+        lastProgressAt[key] = System.currentTimeMillis()
+        lastProgressSize[key] = 0L
         if (fileId != 0) fileIdToKey[fileId] = key
         if (!localPath.isNullOrEmpty()) pathToKey[localPath] = key
         pendingBlocks[key] = block
