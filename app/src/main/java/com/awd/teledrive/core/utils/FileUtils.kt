@@ -23,9 +23,12 @@ object FileUtils {
         onProgress: (Float) -> Unit = {}
     ): List<File> = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
         val parts = mutableListOf<File>()
-        val buffer = ByteArray(1024 * 1024) // 1MB buffer
+        // P1-1: 8 MB buffer — far fewer read/write syscalls when
+        // splitting a multi-GB file.
+        val buffer = ByteArray(8 * 1024 * 1024)
         val totalSize = sourceFile.length()
         var totalBytesReadAcrossParts = 0L
+        var lastProgressEmitMs = 0L
 
         // M35: the output stream is closed in a finally block and partial
         // parts are deleted on failure. Previously a cancel/error leaked
@@ -61,7 +64,16 @@ object FileUtils {
 
                     totalBytesReadAcrossParts += bytesRead
                     if (totalSize > 0) {
-                        onProgress(totalBytesReadAcrossParts.toFloat() / totalSize.toFloat())
+                        // P1-1: throttle progress to ~100 ms — previously
+                        // every 1 MB chunk published a UI/DB update
+                        // (thousands of updates for a multi-GB file).
+                        // Always emit the final 100%.
+                        val now = System.currentTimeMillis()
+                        val progress = totalBytesReadAcrossParts.toFloat() / totalSize.toFloat()
+                        if (progress >= 1f || now - lastProgressEmitMs >= 100L) {
+                            lastProgressEmitMs = now
+                            onProgress(progress)
+                        }
                     }
 
                     // Allow other tasks to breathe, prevents "black screen" and UI freeze
@@ -94,7 +106,8 @@ object FileUtils {
             raf.setLength(0)
             parts.forEach { part ->
                 FileInputStream(part).use { fis ->
-                    val buffer = ByteArray(1024 * 1024)
+                    // P1-1: 8 MB buffer, same as splitFile.
+                    val buffer = ByteArray(8 * 1024 * 1024)
                     var bytesRead: Int
                     while (fis.read(buffer).also { bytesRead = it } != -1) {
                         raf.write(buffer, 0, bytesRead)
