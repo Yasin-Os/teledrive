@@ -1,7 +1,5 @@
 package com.awd.teledrive.ui.screens.auth
 
-import android.content.Intent
-import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
@@ -77,6 +75,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -653,13 +652,7 @@ private fun ApiGuideDialog(onDismiss: () -> Unit) {
             Spacer(modifier = Modifier.height(16.dp))
             TextButton(
                 onClick = {
-                    runCatching {
-                        context.startActivity(
-                            Intent(Intent.ACTION_VIEW, Uri.parse("https://my.telegram.org")).apply {
-                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            }
-                        )
-                    }
+                    openMyTelegramOrg(context)
                     onDismiss()
                 }
             ) {
@@ -746,14 +739,14 @@ fun LoginContent(
     // my.telegram.org). No shared/default credential is used anywhere:
     // previously the login silently submitted a hardcoded API ID/hash for
     // every user. Saved credentials (if any) are prefilled.
-    var apiId by remember(initialApiId) { mutableStateOf(initialApiId) }
-    var apiHash by remember(initialApiHash) { mutableStateOf(initialApiHash) }
+    var apiId by rememberSaveable(initialApiId) { mutableStateOf(initialApiId) }
+    var apiHash by rememberSaveable(initialApiHash) { mutableStateOf(initialApiHash) }
     var apiIdFocused by remember { mutableStateOf(false) }
     var apiHashFocused by remember { mutableStateOf(false) }
 
     var selectedCountry by remember { mutableStateOf<CountryOption?>(findCountryByCode("880")) }
     var countryCode by remember { mutableStateOf("880") }
-    var localPhone by remember { mutableStateOf("") }
+    var localPhone by rememberSaveable { mutableStateOf("") }
     var showCountryDialog by remember { mutableStateOf(false) }
     var showApiGuide by remember { mutableStateOf(false) }
     val context = LocalContext.current
@@ -1155,15 +1148,7 @@ fun LoginContent(
                                         Spacer(modifier = Modifier.height(12.dp))
 
                                         OutlinedButton(
-                                            onClick = {
-                                                runCatching {
-                                                    context.startActivity(
-                                                        Intent(Intent.ACTION_VIEW, Uri.parse("https://my.telegram.org")).apply {
-                                                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                                        }
-                                                    )
-                                                }
-                                            },
+                                            onClick = { openMyTelegramOrg(context) },
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .height(48.dp),
