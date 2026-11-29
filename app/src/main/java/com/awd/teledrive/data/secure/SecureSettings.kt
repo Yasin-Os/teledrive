@@ -130,7 +130,12 @@ class SecureSettings @Inject constructor(
     }
 
     fun getString(key: String, defaultValue: String? = null): String? {
-        return sharedPreferences?.getString(key, defaultValue) ?: defaultValue
+        return try {
+            sharedPreferences?.getString(key, defaultValue) ?: defaultValue
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to read string preference '$key', returning default", e)
+            defaultValue
+        }
     }
 
     fun saveBoolean(key: String, value: Boolean) {
@@ -138,7 +143,12 @@ class SecureSettings @Inject constructor(
     }
 
     fun getBoolean(key: String, defaultValue: Boolean = false): Boolean {
-        return sharedPreferences?.getBoolean(key, defaultValue) ?: defaultValue
+        return try {
+            sharedPreferences?.getBoolean(key, defaultValue) ?: defaultValue
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to read boolean preference '$key', returning default", e)
+            defaultValue
+        }
     }
 
     fun saveInt(key: String, value: Int) {
@@ -146,7 +156,12 @@ class SecureSettings @Inject constructor(
     }
 
     fun getInt(key: String, defaultValue: Int = 0): Int {
-        return sharedPreferences?.getInt(key, defaultValue) ?: defaultValue
+        return try {
+            sharedPreferences?.getInt(key, defaultValue) ?: defaultValue
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to read int preference '$key', returning default", e)
+            defaultValue
+        }
     }
 
     fun saveLong(key: String, value: Long) {
@@ -154,7 +169,12 @@ class SecureSettings @Inject constructor(
     }
 
     fun getLong(key: String, defaultValue: Long = 0L): Long {
-        return sharedPreferences?.getLong(key, defaultValue) ?: defaultValue
+        return try {
+            sharedPreferences?.getLong(key, defaultValue) ?: defaultValue
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to read long preference '$key', returning default", e)
+            defaultValue
+        }
     }
 
     /**
@@ -167,19 +187,43 @@ class SecureSettings @Inject constructor(
      * these for every lock decision.
      */
     fun getStringStrict(key: String, defaultValue: String? = null): String? {
-        return requirePrefs().getString(key, defaultValue)
+        return try {
+            requirePrefs().getString(key, defaultValue)
+        } catch (e: IllegalStateException) {
+            throw e
+        } catch (e: Exception) {
+            throw IllegalStateException("Secure storage read failed for '$key'", e)
+        }
     }
 
     fun getBooleanStrict(key: String, defaultValue: Boolean = false): Boolean {
-        return requirePrefs().getBoolean(key, defaultValue)
+        return try {
+            requirePrefs().getBoolean(key, defaultValue)
+        } catch (e: IllegalStateException) {
+            throw e
+        } catch (e: Exception) {
+            throw IllegalStateException("Secure storage read failed for '$key'", e)
+        }
     }
 
     fun getIntStrict(key: String, defaultValue: Int = 0): Int {
-        return requirePrefs().getInt(key, defaultValue)
+        return try {
+            requirePrefs().getInt(key, defaultValue)
+        } catch (e: IllegalStateException) {
+            throw e
+        } catch (e: Exception) {
+            throw IllegalStateException("Secure storage read failed for '$key'", e)
+        }
     }
 
     fun getLongStrict(key: String, defaultValue: Long = 0L): Long {
-        return requirePrefs().getLong(key, defaultValue)
+        return try {
+            requirePrefs().getLong(key, defaultValue)
+        } catch (e: IllegalStateException) {
+            throw e
+        } catch (e: Exception) {
+            throw IllegalStateException("Secure storage read failed for '$key'", e)
+        }
     }
 
     fun saveStringList(key: String, list: List<String>) {

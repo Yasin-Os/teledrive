@@ -47,19 +47,32 @@ class ConnectivityObserver @Inject constructor(
         val request = NetworkRequest.Builder()
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             .build()
-        connectivityManager.registerNetworkCallback(request, callback)
-
-        // Initial state
-        val activeNetwork = connectivityManager.activeNetwork
-        val caps = connectivityManager.getNetworkCapabilities(activeNetwork)
-        if (caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true) {
-            send(Status.Available)
-        } else {
-            send(Status.Unavailable)
+        val registered = try {
+            connectivityManager.registerNetworkCallback(request, callback)
+            true
+        } catch (e: Exception) {
+            android.util.Log.w("ConnectivityObserver", "Failed to register network callback", e)
+            false
         }
 
+        // Initial state
+        val isAvailable = try {
+            val activeNetwork = connectivityManager.activeNetwork
+            val caps = connectivityManager.getNetworkCapabilities(activeNetwork)
+            caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+        } catch (e: Exception) {
+            android.util.Log.w("ConnectivityObserver", "Failed to inspect initial network state", e)
+            true
+        }
+        send(if (isAvailable) Status.Available else Status.Unavailable)
+
         awaitClose {
-            connectivityManager.unregisterNetworkCallback(callback)
+            if (registered) {
+                try {
+                    connectivityManager.unregisterNetworkCallback(callback)
+                } catch (_: Exception) {
+                }
+            }
         }
     }.distinctUntilChanged()
 

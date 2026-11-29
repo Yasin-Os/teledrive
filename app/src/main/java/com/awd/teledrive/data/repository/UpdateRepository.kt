@@ -102,8 +102,12 @@ class UpdateRepository @Inject constructor(
     }
 
     init {
-        createUpdateNotificationChannel()
-        dismissedTag = prefs.getString("dismissed_tag", null)
+        try {
+            createUpdateNotificationChannel()
+        } catch (e: Exception) {
+            Log.w("UpdateRepository", "Failed to create update notification channel", e)
+        }
+        dismissedTag = runCatching { prefs.getString("dismissed_tag", null) }.getOrNull()
     }
 
     private fun saveDismissedTag(tag: String?) {
@@ -135,19 +139,23 @@ class UpdateRepository @Inject constructor(
      * তবে সাথে সাথে স্বয়ংক্রিয়ভাবে ইনস্টলার ওপেন করবে।
      */
     fun onAppResumed() {
-        val pendingFile = pendingPermissionApkFile
-        if (pendingFile != null && pendingFile.exists()) {
-            // Re-validate before installing: the file may have been replaced
-            // or corrupted while the user was in Settings (L3).
-            if (!isValidApkFile(pendingFile)) {
-                Log.w("UpdateRepository", "Pending APK failed validation, dropping it")
-                pendingPermissionApkFile = null
-                return
+        try {
+            val pendingFile = pendingPermissionApkFile
+            if (pendingFile != null && pendingFile.exists()) {
+                // Re-validate before installing: the file may have been replaced
+                // or corrupted while the user was in Settings (L3).
+                if (!isValidApkFile(pendingFile)) {
+                    Log.w("UpdateRepository", "Pending APK failed validation, dropping it")
+                    pendingPermissionApkFile = null
+                    return
+                }
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || context.packageManager.canRequestPackageInstalls()) {
+                    pendingPermissionApkFile = null
+                    installApk(pendingFile)
+                }
             }
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || context.packageManager.canRequestPackageInstalls()) {
-                pendingPermissionApkFile = null
-                installApk(pendingFile)
-            }
+        } catch (e: Exception) {
+            Log.w("UpdateRepository", "onAppResumed failed", e)
         }
     }
 
@@ -233,6 +241,8 @@ class UpdateRepository @Inject constructor(
                     _updateState.value = UpdateState.Error("Could not reach update server")
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.e("UpdateRepository", "Update check failed", e)
             recordCheckStatus("Check failed")

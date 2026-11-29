@@ -105,6 +105,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.lifecycleScope
 import androidx.navigation.compose.rememberNavController
 import com.awd.teledrive.core.utils.VersionUtils
+import com.awd.teledrive.data.local.TeleDriveDatabase
 import com.awd.teledrive.data.model.GitHubRelease
 import com.awd.teledrive.data.repository.SettingsRepository
 import com.awd.teledrive.data.repository.UpdateRepository
@@ -117,6 +118,7 @@ import com.awd.teledrive.ui.theme.TeledriveTheme
 import com.awd.teledrive.ui.theme.ThemeRepository
 import com.awd.teledrive.ui.theme.ThemeViewModel
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -137,9 +139,9 @@ private sealed interface StorageInitState {
 @AndroidEntryPoint
 class MainActivity : AppCompatActivity() {
 
-    // Lazy so a persistent SecureSettings / encrypted-DB passphrase failure
-    // never crashes MainActivity during Hilt injection before the retry UI can
-    // be rendered (F4 / H23).
+    // Lazy so a persistent SecureSettings / encrypted-DB / TDLib startup
+    // failure never crashes MainActivity during Hilt injection before the
+    // splash and F5 retry UI can be rendered (F4 / H23).
     @Inject
     lateinit var workerManager: dagger.Lazy<TeleDriveWorkerManager>
 
@@ -147,7 +149,10 @@ class MainActivity : AppCompatActivity() {
     lateinit var secureSettings: SecureSettings
 
     @Inject
-    lateinit var settingsRepository: SettingsRepository
+    lateinit var settingsRepository: dagger.Lazy<SettingsRepository>
+
+    @Inject
+    lateinit var database: dagger.Lazy<TeleDriveDatabase>
 
     @Inject
     lateinit var updateRepository: UpdateRepository
@@ -160,38 +165,44 @@ class MainActivity : AppCompatActivity() {
 
     private val _storageState = MutableStateFlow<StorageInitState>(StorageInitState.Checking)
     private val isProbingStorage = AtomicBoolean(false)
+    private val hasEnteredMainContent = AtomicBoolean(false)
 
     private val requestPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
     ) { _ -> }
 
     private fun checkAndRequestPermissions() {
-        val permissions = mutableListOf<String>()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            permissions.add(Manifest.permission.POST_NOTIFICATIONS)
-            permissions.add(Manifest.permission.READ_MEDIA_IMAGES)
-            permissions.add(Manifest.permission.READ_MEDIA_VIDEO)
-            permissions.add(Manifest.permission.READ_MEDIA_AUDIO)
-        } else {
-            permissions.add(Manifest.permission.READ_EXTERNAL_STORAGE)
-            permissions.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
-        }
-        permissions.add(Manifest.permission.CAMERA)
+        try {
+            val permissions = mutableListOf<String>()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                permissions.add(Manifest.permission.POST_NOTIFICATIONS)
+                permissions.add(Manifest.permission.READ_MEDIA_IMAGES)
+                permissions.add(Manifest.permission.READ_MEDIA_VIDEO)
+                permissions.add(Manifest.permission.READ_MEDIA_AUDIO)
+            } else {
+                permissions.add(Manifest.permission.READ_EXTERNAL_STORAGE)
+                permissions.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            }
+            permissions.add(Manifest.permission.CAMERA)
 
-        val missing = permissions.filter {
-            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
-        }
-        if (missing.isNotEmpty()) {
-            requestPermissionLauncher.launch(missing.toTypedArray())
+            val missing = permissions.filter {
+                ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+            }
+            if (missing.isNotEmpty()) {
+                requestPermissionLauncher.launch(missing.toTypedArray())
+            }
+        } catch (e: Exception) {
+            Log.w("MainActivity", "Failed to request startup permissions", e)
         }
     }
 
     /**
-     * F4 / H23: verifies that SecureSettings and the encrypted-DB passphrase
-     * can be accessed before touching Room/Hilt database consumers. Retries a
-     * few times off the main thread for transient Keystore lock hiccups; if it
-     * stays unavailable, returns a user-facing detail so the UI shows a retry
-     * screen instead of crashing or dead-ending.
+     * F4 / H23: verifies that SecureSettings, the encrypted-DB passphrase, and
+     * the local Room/SQLCipher database can be opened off the main thread
+     * before touching Hilt database consumers. Retries a few times for
+     * transient Keystore lock hiccups; if anything stays unavailable, returns a
+     * user-facing detail so the UI shows SecureStorageUnavailableScreen instead
+     * of crashing or entering a crash loop.
      */
     private fun probeSecureStorageReady(): String? {
         if (!secureSettings.isSecureStorageAvailable) {
@@ -204,22 +215,44 @@ class MainActivity : AppCompatActivity() {
             return "Encrypted storage could not be unlocked from the device Keystore."
         }
         val plainFile = getDatabasePath("teledrive_no_enc.db")
-        if (plainFile.exists() && plainFile.length() > 0L) {
-            return null
-        }
-        var lastError: Exception? = null
-        repeat(3) { attempt ->
-            try {
-                val passphrase = secureSettings.getOrCreateDatabasePassphrase()
-                passphrase.fill(0)
-                return null
-            } catch (e: Exception) {
-                lastError = e
-                if (attempt < 2) runCatching { Thread.sleep(400L) }
+        if (!(plainFile.exists() && plainFile.length() > 0L)) {
+            var lastError: Exception? = null
+            var passphraseReady = false
+            repeat(3) { attempt ->
+                try {
+                    val passphrase = secureSettings.getOrCreateDatabasePassphrase()
+                    passphrase.fill(0)
+                    passphraseReady = true
+                    return@repeat
+                } catch (e: Exception) {
+                    lastError = e
+                    if (attempt < 2) runCatching { Thread.sleep(400L) }
+                }
+            }
+            if (!passphraseReady) {
+                Log.e("MainActivity", "Encrypted DB passphrase remains unavailable", lastError)
+                return lastError?.message ?: "Could not retrieve the encrypted database key."
             }
         }
-        Log.e("MainActivity", "Encrypted DB passphrase remains unavailable", lastError)
-        return lastError?.message ?: "Could not retrieve the encrypted database key."
+
+        // Warm up and verify Room + SQLCipher initialization off the main
+        // thread so missing native libs, migration errors, or locked DB files
+        // surface on the F5 retry UI instead of crashing NavGraph/ViewModels.
+        val db = try {
+            database.get()
+        } catch (e: Throwable) {
+            if (e is VirtualMachineError) throw e
+            Log.e("MainActivity", "Local database provider failed during startup probe", e)
+            return e.message ?: "Could not initialize the local encrypted database."
+        }
+        try {
+            db.openHelper.writableDatabase
+        } catch (e: Throwable) {
+            if (e is VirtualMachineError) throw e
+            Log.e("MainActivity", "Local database failed to open during startup probe", e)
+            return e.message ?: "Could not open the local encrypted database."
+        }
+        return null
     }
 
     private suspend fun checkSecureStorageAvailability() {
@@ -227,14 +260,28 @@ class MainActivity : AppCompatActivity() {
         try {
             _storageState.value = StorageInitState.Checking
             val failureDetail = withContext(Dispatchers.IO) {
-                probeSecureStorageReady()
+                val detail = probeSecureStorageReady()
+                if (detail == null) {
+                    runCatching { themeRepository.reloadFromStorage() }
+                        .onFailure { Log.w("MainActivity", "Theme reload failed after storage probe", it) }
+                    runCatching { settingsRepository.get().reloadFromStorage() }
+                        .onFailure { Log.w("MainActivity", "Settings reload failed after storage probe", it) }
+                }
+                detail
             }
             if (failureDetail == null) {
-                themeRepository.reloadFromStorage()
                 _storageState.value = StorageInitState.Ready
             } else {
                 _storageState.value = StorageInitState.Unavailable(failureDetail)
             }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            if (e is VirtualMachineError) throw e
+            Log.e("MainActivity", "Unexpected error during startup storage probe", e)
+            _storageState.value = StorageInitState.Unavailable(
+                e.message ?: "Unexpected error while unlocking secure storage."
+            )
         } finally {
             isProbingStorage.set(false)
         }
@@ -276,26 +323,41 @@ class MainActivity : AppCompatActivity() {
                 if (event == Lifecycle.Event.ON_RESUME) {
                     if (_storageState.value is StorageInitState.Unavailable) {
                         lifecycleScope.launch { checkSecureStorageAvailability() }
-                    } else if (_storageState.value is StorageInitState.Ready) {
-                        val now = SystemClock.elapsedRealtime()
-                        if (lastPauseTimeElapsed != 0L && (now < lastPauseTimeElapsed || now - lastPauseTimeElapsed > 15_000L)) {
-                            securityViewModel.setLocked(true)
+                    } else if (_storageState.value is StorageInitState.Ready && hasEnteredMainContent.get()) {
+                        runCatching {
+                            val now = SystemClock.elapsedRealtime()
+                            if (lastPauseTimeElapsed != 0L && (now < lastPauseTimeElapsed || now - lastPauseTimeElapsed > 15_000L)) {
+                                securityViewModel.setLocked(true)
+                            }
+                            lastPauseTimeElapsed = 0L
+                            if (securityViewModel.isSecureModeActive.value) {
+                                securityViewModel.checkVaultAutoLock()
+                            }
+                        }.onFailure { e ->
+                            Log.e("MainActivity", "Error updating lock state on resume", e)
                         }
+                    } else {
                         lastPauseTimeElapsed = 0L
-                        if (securityViewModel.isSecureModeActive.value) {
-                            securityViewModel.checkVaultAutoLock()
-                        }
                     }
-                    updateRepository.onAppResumed()
+                    runCatching { updateRepository.onAppResumed() }
+                        .onFailure { e -> Log.w("MainActivity", "updateRepository.onAppResumed failed", e) }
                     lifecycleScope.launch {
-                        updateRepository.checkForUpdates(manual = false)
+                        runCatching { updateRepository.checkForUpdates(manual = false) }
+                            .onFailure { e ->
+                                if (e is CancellationException) throw e
+                                Log.w("MainActivity", "Background update check failed on resume", e)
+                            }
                     }
                 } else if (event == Lifecycle.Event.ON_PAUSE) {
                     lastPauseTimeElapsed = SystemClock.elapsedRealtime()
-                    if (_storageState.value is StorageInitState.Ready) {
-                        // Vault 2.0: the safe-folder auto-lock timer measures
-                        // from here (persisted, so it survives process death).
-                        securityViewModel.recordVaultBackgroundedAt()
+                    if (_storageState.value is StorageInitState.Ready && hasEnteredMainContent.get()) {
+                        runCatching {
+                            // Vault 2.0: the safe-folder auto-lock timer measures
+                            // from here (persisted, so it survives process death).
+                            securityViewModel.recordVaultBackgroundedAt()
+                        }.onFailure { e ->
+                            Log.w("MainActivity", "Error recording vault background time", e)
+                        }
                     }
                 }
             },
@@ -320,16 +382,20 @@ class MainActivity : AppCompatActivity() {
             LaunchedEffect(showSplash, storageState) {
                 if (!showSplash && storageState is StorageInitState.Ready) {
                     // P1-9: প্রথম ফ্রেমের পর শুরু করা — onCreate-এর ক্রিটিক্যাল পাথে নয়
-                    updateRepository.checkForUpdates(manual = false)
+                    runCatching { updateRepository.checkForUpdates(manual = false) }
+                        .onFailure { if (it is CancellationException) throw it }
                     runCatching {
                         workerManager.get().scheduleCoreRefresh()
-                        if (settingsRepository.isAutoBackupEnabled.value) {
+                        if (settingsRepository.get().isAutoBackupEnabled.value) {
                             workerManager.get().scheduleBackup(true)
                         }
+                    }.onFailure { e ->
+                        Log.w("MainActivity", "Failed to schedule background workers after splash", e)
                     }
                     while (true) {
                         delay(5 * 60 * 1000L)
-                        updateRepository.checkForUpdates(manual = false)
+                        runCatching { updateRepository.checkForUpdates(manual = false) }
+                            .onFailure { if (it is CancellationException) throw it }
                     }
                 }
             }
@@ -349,6 +415,7 @@ class MainActivity : AppCompatActivity() {
                             } else {
                                 when (val currentStorage = storageState) {
                                     is StorageInitState.Ready -> {
+                                        hasEnteredMainContent.set(true)
                                         val navController = rememberNavController()
                                         NavGraph(
                                             navController = navController,

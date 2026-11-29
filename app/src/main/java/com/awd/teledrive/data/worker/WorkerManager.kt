@@ -23,9 +23,9 @@ import kotlinx.coroutines.flow.combine
 @Singleton
 class TeleDriveWorkerManager @Inject constructor(
     @param:ApplicationContext private val context: Context,
-    private val secureSettings: SecureSettings,
-    private val settingsRepository: SettingsRepository,
-    private val driveRepository: DriveRepository
+    private val secureSettings: dagger.Lazy<SecureSettings>,
+    private val settingsRepository: dagger.Lazy<SettingsRepository>,
+    private val driveRepository: dagger.Lazy<DriveRepository>
 ) {
     fun scheduleBackup(enabled: Boolean) {
         try {
@@ -34,14 +34,14 @@ class TeleDriveWorkerManager @Inject constructor(
                 return
             }
 
-            val lastBackupTime = secureSettings.getLong("last_backup_time", 0L)
+            val lastBackupTime = secureSettings.get().getLong("last_backup_time", 0L)
             val data = Data.Builder()
                 .putLong("last_backup_time", lastBackupTime)
                 .build()
 
             // Wi-Fi Only চালু থাকলে শুধু unmetered (সাধারণত Wi-Fi)
             // নেটওয়ার্কে ব্যাকআপ চলবে; বন্ধ থাকলে যেকোনো সংযোগে চলবে।
-            val requiredNetworkType = if (settingsRepository.isBackupWifiOnlyEnabled.value) {
+            val requiredNetworkType = if (settingsRepository.get().isBackupWifiOnlyEnabled.value) {
                 NetworkType.UNMETERED
             } else {
                 NetworkType.CONNECTED
@@ -64,7 +64,7 @@ class TeleDriveWorkerManager @Inject constructor(
             )
 
             // ব্যাকআপ চালু করলে সাথে সাথে একবার ফোল্ডার স্ক্যান ও আপলোড শুরু করবে
-            driveRepository.runImmediateFolderBackup()
+            driveRepository.get().runImmediateFolderBackup()
         } catch (e: Exception) {
             e.printStackTrace()
         }
@@ -79,7 +79,7 @@ class TeleDriveWorkerManager @Inject constructor(
             // reports progress through its foreground notification.
             // এটি ম্যানুয়াল "Backup Now" — ব্যবহারকারীর স্পষ্ট নির্দেশ বলে
             // Auto Backup টগল ও Wi-Fi Only এখানে প্রযোজ্য নয়।
-            val lastBackupTime = secureSettings.getLong("last_backup_time", 0L)
+            val lastBackupTime = secureSettings.get().getLong("last_backup_time", 0L)
             val data = Data.Builder()
                 .putLong("last_backup_time", lastBackupTime)
                 .putBoolean("manual", true)

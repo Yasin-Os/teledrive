@@ -1,6 +1,7 @@
 package com.awd.teledrive.data.remote
 
 import android.util.Log
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -36,7 +37,12 @@ class TelegramClient @Inject constructor() {
     // single-threaded emitter instead: the TDLib callback never blocks,
     // updates are emitted in arrival order, and emit() suspends
     // (instead of dropping) when subscribers are behind.
-    private val emitScope = CoroutineScope(SupervisorJob() + Dispatchers.Default.limitedParallelism(1))
+    private val emitExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        Log.e("TelegramClient", "Unhandled error emitting TDLib update", throwable)
+    }
+    private val emitScope = CoroutineScope(
+        SupervisorJob() + Dispatchers.Default.limitedParallelism(1) + emitExceptionHandler
+    )
     private val _updates = MutableSharedFlow<TdApi.Object>(extraBufferCapacity = 500)
     val updates = _updates.asSharedFlow()
 
@@ -90,7 +96,8 @@ class TelegramClient @Inject constructor() {
         } catch (e: UnsatisfiedLinkError) {
             Log.e("TelegramClient", "Failed to load TDLib native library", e)
             null
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
+            if (e is VirtualMachineError) throw e
             Log.e("TelegramClient", "Error creating TDLib client", e)
             null
         }
@@ -99,10 +106,16 @@ class TelegramClient @Inject constructor() {
     fun send(function: TdApi.Function<out TdApi.Object>, resultHandler: Client.ResultHandler = Client.ResultHandler { }) {
         val currentClient = client
         if (currentClient != null) {
-            currentClient.send(function, resultHandler)
+            try {
+                currentClient.send(function, resultHandler)
+            } catch (e: Throwable) {
+                if (e is VirtualMachineError) throw e
+                Log.e("TelegramClient", "Failed to send TDLib request ${function::class.simpleName}", e)
+                runCatching { resultHandler.onResult(TdApi.Error(500, e.message ?: "TDLib send failed")) }
+            }
         } else {
             Log.e("TelegramClient", "Cannot send request: client is null (initialization failed?)")
-            resultHandler.onResult(TdApi.Error(500, "TDLib client not initialized"))
+            runCatching { resultHandler.onResult(TdApi.Error(500, "TDLib client not initialized")) }
         }
     }
 }
