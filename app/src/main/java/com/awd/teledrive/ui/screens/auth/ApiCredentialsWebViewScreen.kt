@@ -190,10 +190,9 @@ fun ApiCredentialsWebViewScreen(
                         settings.allowContentAccess = false
                         settings.setSupportMultipleWindows(false)
 
-                        CookieManager.getInstance().apply {
-                            setAcceptCookie(true)
-                            setAcceptThirdPartyCookies(this@apply, false)
-                        }
+                        val cookieManager = CookieManager.getInstance()
+                        cookieManager.setAcceptCookie(true)
+                        cookieManager.setAcceptThirdPartyCookies(this, false)
 
                         webViewClient = object : WebViewClient() {
                             override fun shouldOverrideUrlLoading(
