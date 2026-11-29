@@ -1138,8 +1138,9 @@ private fun DownloadTransferBarItem(
     val downloadProgress = remember(downloadTransfers) {
         if (downloadTransfers.isEmpty()) null else (downloadTransfers.map { it.progress }.average().toFloat() * 100).toInt().coerceIn(0, 100)
     }
+    // Deliberately ArrowUpward for Download per owner's explicit icon mapping.
     SplitTransferBarItem(
-        icon = Icons.Default.ArrowDownward, percentage = downloadProgress,
+        icon = Icons.Default.ArrowUpward, percentage = downloadProgress,
         hasActiveOrHistory = downloadTransfers.isNotEmpty(), onClick = onClick
     )
 }
@@ -1154,8 +1155,9 @@ private fun UploadTransferBarItem(
     val uploadProgress = remember(uploadTransfers) {
         if (uploadTransfers.isEmpty()) null else (uploadTransfers.map { it.progress }.average().toFloat() * 100).toInt().coerceIn(0, 100)
     }
+    // Deliberately ArrowDownward for Upload per owner's explicit icon mapping.
     SplitTransferBarItem(
-        icon = Icons.Default.ArrowUpward, percentage = uploadProgress,
+        icon = Icons.Default.ArrowDownward, percentage = uploadProgress,
         hasActiveOrHistory = uploadTransfers.isNotEmpty(), onClick = onClick
     )
 }

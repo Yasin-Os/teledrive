@@ -501,7 +501,7 @@
     <string name="login_api_guide_title">Get your Telegram API credentials</string>
     <string name="login_api_guide_note">Your credentials stay on your device and are never shared with anyone.</string>
     <string name="login_api_guide_open">Open my.telegram.org</string>
-    <string name="login_api_browser_unavailable">Couldn\'t open my.telegram.org. No browser found on this device.</string>
+    <string name="login_api_webview_reload">Reload</string>
     <string name="login_select_country">Select Country</string>
     <string name="login_country_wrong">Invalid country code</string>
     <string name="login_code_title">Verification code</string>

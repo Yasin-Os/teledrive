@@ -40,6 +40,7 @@ import androidx.navigation.navArgument
 import com.awd.teledrive.R
 import com.awd.teledrive.data.repository.DriveRepository
 import com.awd.teledrive.domain.model.DriveItem
+import com.awd.teledrive.ui.screens.auth.ApiCredentialsWebViewScreen
 import com.awd.teledrive.ui.screens.auth.LoginScreen
 import com.awd.teledrive.ui.screens.home.HomeScreen
 import com.awd.teledrive.ui.screens.home.HomeViewModel
@@ -72,6 +73,7 @@ import java.io.File
 sealed class Screen(val route: String, val icon: ImageVector? = null, val labelRes: Int? = null) {
     object Security : Screen("security")
     object Login : Screen("login")
+    object ApiCredentialsWebView : Screen("api_credentials_webview")
     object Home : Screen("home", Icons.Default.Home, R.string.home)
     object Starred : Screen("starred", Icons.Default.Star, R.string.starred)
     object Media : Screen("media", Icons.Default.PermMedia, R.string.media)
@@ -144,7 +146,8 @@ fun NavGraph(
         isViewingSafeContent ||
         currentRoute == Screen.Security.route ||
         currentRoute == Screen.SecureStorage.route ||
-        currentRoute == Screen.Login.route
+        currentRoute == Screen.Login.route ||
+        currentRoute == Screen.ApiCredentialsWebView.route
 
     LaunchedEffect(isSensitiveScreen) {
         onSensitiveScreenChanged(isSensitiveScreen)
@@ -216,7 +219,8 @@ fun NavGraph(
         if (currentRoute != null &&
             loginUiState !is com.awd.teledrive.ui.screens.auth.LoginUiState.Success &&
             loginUiState !is com.awd.teledrive.ui.screens.auth.LoginUiState.Loading &&
-            currentRoute != Screen.Login.route && 
+            currentRoute != Screen.Login.route &&
+            currentRoute != Screen.ApiCredentialsWebView.route &&
             currentRoute != Screen.Security.route) {
             HomeViewModel.resetInitialSync()
             securityViewModel.lockSecureMode()
@@ -300,6 +304,22 @@ fun NavGraph(
                         val nextRoute = if (securityViewModel.isLocked.value) Screen.Security.route else Screen.Home.route
                         navController.navigate(nextRoute) {
                             popUpTo(Screen.Login.route) { inclusive = true }
+                        }
+                    },
+                    onOpenApiCredentialsWebView = {
+                        if (navController.currentDestination?.route != Screen.ApiCredentialsWebView.route) {
+                            navController.navigate(Screen.ApiCredentialsWebView.route) {
+                                launchSingleTop = true
+                            }
+                        }
+                    }
+                )
+            }
+            composable(Screen.ApiCredentialsWebView.route) {
+                ApiCredentialsWebViewScreen(
+                    onClose = {
+                        if (navController.currentDestination?.route == Screen.ApiCredentialsWebView.route) {
+                            navController.popBackStack()
                         }
                     }
                 )

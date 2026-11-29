@@ -595,8 +595,10 @@ private fun CountryPickerDialog(
 //  API credentials guide
 // ──────────────────────────────────────────────────────────────
 @Composable
-private fun ApiGuideDialog(onDismiss: () -> Unit) {
-    val context = LocalContext.current
+private fun ApiGuideDialog(
+    onOpenMyTelegramOrg: () -> Unit,
+    onDismiss: () -> Unit
+) {
     val steps = listOf(
         stringResource(R.string.login_api_step1),
         stringResource(R.string.login_api_step2),
@@ -652,8 +654,8 @@ private fun ApiGuideDialog(onDismiss: () -> Unit) {
             Spacer(modifier = Modifier.height(16.dp))
             TextButton(
                 onClick = {
-                    openMyTelegramOrg(context)
                     onDismiss()
+                    onOpenMyTelegramOrg()
                 }
             ) {
                 Text(
@@ -682,6 +684,7 @@ private fun ApiGuideDialog(onDismiss: () -> Unit) {
 @Composable
 fun LoginScreen(
     onLoginSuccess: () -> Unit,
+    onOpenApiCredentialsWebView: () -> Unit = {},
     viewModel: LoginViewModel = hiltViewModel()
 ) {
     val uiState by viewModel.uiState.collectAsState()
@@ -716,7 +719,8 @@ fun LoginScreen(
         onCodeSubmit = viewModel::onCodeSubmit,
         onPasswordSubmit = viewModel::onPasswordSubmit,
         onResendCode = viewModel::onResendCode,
-        onBackToPhoneInput = viewModel::onBackToPhoneInput
+        onBackToPhoneInput = viewModel::onBackToPhoneInput,
+        onOpenApiCredentialsWebView = onOpenApiCredentialsWebView
     )
 }
 
@@ -733,7 +737,8 @@ fun LoginContent(
     onCodeSubmit: (String) -> Unit,
     onPasswordSubmit: (String) -> Unit,
     onResendCode: () -> Unit = {},
-    onBackToPhoneInput: () -> Unit = {}
+    onBackToPhoneInput: () -> Unit = {},
+    onOpenApiCredentialsWebView: () -> Unit = {}
 ) {
     // The user must enter their own Telegram API credentials (from
     // my.telegram.org). No shared/default credential is used anywhere:
@@ -744,12 +749,11 @@ fun LoginContent(
     var apiIdFocused by remember { mutableStateOf(false) }
     var apiHashFocused by remember { mutableStateOf(false) }
 
-    var selectedCountry by remember { mutableStateOf<CountryOption?>(findCountryByCode("880")) }
-    var countryCode by remember { mutableStateOf("880") }
+    var countryCode by rememberSaveable { mutableStateOf("880") }
+    var selectedCountry by remember { mutableStateOf<CountryOption?>(findCountryByCode(countryCode)) }
     var localPhone by rememberSaveable { mutableStateOf("") }
     var showCountryDialog by remember { mutableStateOf(false) }
     var showApiGuide by remember { mutableStateOf(false) }
-    val context = LocalContext.current
 
     var code by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
@@ -793,7 +797,10 @@ fun LoginContent(
     }
 
     if (showApiGuide) {
-        ApiGuideDialog(onDismiss = { showApiGuide = false })
+        ApiGuideDialog(
+            onOpenMyTelegramOrg = onOpenApiCredentialsWebView,
+            onDismiss = { showApiGuide = false }
+        )
     }
 
     val submitFormattedPhone = {
@@ -1148,7 +1155,7 @@ fun LoginContent(
                                         Spacer(modifier = Modifier.height(12.dp))
 
                                         OutlinedButton(
-                                            onClick = { openMyTelegramOrg(context) },
+                                            onClick = onOpenApiCredentialsWebView,
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .height(48.dp),

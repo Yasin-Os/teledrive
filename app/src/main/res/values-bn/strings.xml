@@ -501,7 +501,7 @@
     <string name="login_api_guide_title">আপনার Telegram API credentials নিন</string>
     <string name="login_api_guide_note">আপনার credentials শুধু আপনার ডিভাইসেই থাকে, কারো সাথে শেয়ার করা হয় না।</string>
     <string name="login_api_guide_open">my.telegram.org খুলুন</string>
-    <string name="login_api_browser_unavailable">my.telegram.org খোলা যায়নি। এই ডিভাইসে কোনো ব্রাউজার পাওয়া যায়নি।</string>
+    <string name="login_api_webview_reload">রিলোড করুন</string>
     <string name="login_select_country">দেশ নির্বাচন করুন</string>
     <string name="login_country_wrong">ভুল দেশের কোড</string>
     <string name="login_code_title">যাচাইকরণ কোড</string>

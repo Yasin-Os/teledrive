@@ -199,7 +199,6 @@ dependencies {
     implementation(libs.argon2kt)
     implementation(libs.androidx.biometric)
     implementation(libs.androidx.documentfile)
-    implementation(libs.androidx.browser)
 
     // WorkManager
     implementation(libs.androidx.work.runtime.ktx)
