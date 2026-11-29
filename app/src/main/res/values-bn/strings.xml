@@ -177,6 +177,7 @@
     <string name="large_file_message">\"%s\" ফাইলটি 2GB-এর বেশি। সব ধরনের ফাইল (ভিডিও, ZIP ইত্যাদি) সমর্থিত, তবে আপলোডের জন্য ভাগ করে নিতে হবে। চালিয়ে যাবেন?</string>
     <string name="all_transfers_completed">সব ট্রান্সফার সম্পন্ন হয়েছে</string>
     <string name="transferring_count">%dটি ফাইল ট্রান্সফার হচ্ছে</string>
+    <string name="transfer_stalled_retrying">আটকে গেছে — আবার চেষ্টা করছি…</string>
     <string name="downloading_count">%dটি ফাইল ডাউনলোড হচ্ছে</string>
     <string name="uploading_count">%dটি ফাইল আপলোড হচ্ছে</string>
     <string name="cancel_all">সব বাতিল করুন</string>
