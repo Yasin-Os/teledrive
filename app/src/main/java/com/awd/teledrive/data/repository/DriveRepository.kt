@@ -42,6 +42,7 @@ import com.awd.teledrive.domain.model.VirtualFolder
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
@@ -101,7 +102,10 @@ class DriveRepository @Inject constructor(
         private const val CACHE_SIZE_REFRESH_INTERVAL_MS = 15 * 60 * 1000L
     }
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        Log.e("DriveRepo", "Unhandled error in DriveRepository coroutine", throwable)
+    }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
     private var savedMessagesChatId: Long = 0
     private var legacySavedMessagesId: Long = 0
     private val _savedMessagesChatIdFlow = MutableStateFlow(0L)
@@ -120,10 +124,15 @@ class DriveRepository @Inject constructor(
 
     fun getSavedMessagesChatIdFlow(): Flow<Long> = _savedMessagesChatIdFlow.asStateFlow()
 
-    init {
+    // Invoked from the class-end init block so all fields (manifestLock,
+    // currentManifest, pendingManifestPartTempIds, splitUploads, etc.) are
+    // guaranteed to be initialized before this coroutine starts.
+    private fun startStartupObservers() {
         scope.launch {
-            transferRepository.clearCompleted()
-            registerRealTimeFolderWatcher()
+            runCatching { transferRepository.clearCompleted() }
+                .onFailure { Log.w("DriveRepo", "Startup clearCompleted failed", it) }
+            runCatching { registerRealTimeFolderWatcher() }
+                .onFailure { Log.w("DriveRepo", "Startup watcher registration failed", it) }
 
             telegramClient.updates.collect { update ->
                 // H19: never let a single bad update or Room exception kill the
@@ -3882,6 +3891,10 @@ class DriveRepository @Inject constructor(
     }
 
     private data class SplitMetadata(val groupId: String, val partIndex: Int, val totalParts: Int, val originalName: String)
+
+    init {
+        startStartupObservers()
+    }
 }
 
 /** One backup folder's health, as shown on the backup health dashboard. */

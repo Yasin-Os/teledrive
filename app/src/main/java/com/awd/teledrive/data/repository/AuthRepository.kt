@@ -6,10 +6,12 @@ import com.awd.teledrive.data.secure.SecureSessionManager
 import com.awd.teledrive.data.secure.SecureSettings
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -21,6 +23,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.drinkless.tdlib.TdApi
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -42,8 +45,13 @@ class AuthRepository @Inject constructor(
     private val driveRepository: dagger.Lazy<DriveRepository>,
     @param:ApplicationContext private val context: Context
 ) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        android.util.Log.e("AuthRepository", "Unhandled error in AuthRepository coroutine", throwable)
+    }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
     private val isLoggingOut = AtomicBoolean(false)
+    private val isSendingTdlibParameters = AtomicBoolean(false)
+    private val tdlibLockRetryCount = AtomicInteger(0)
     private val logoutMutex = Mutex()
 
     // H24: the saved "authenticated" flag is not trusted as the
@@ -74,8 +82,12 @@ class AuthRepository @Inject constructor(
             }
         }
         telegramClient.send(TdApi.GetAuthorizationState()) { result ->
-            if (result is TdApi.AuthorizationState) {
-                handleAuthorizationState(result)
+            try {
+                if (result is TdApi.AuthorizationState) {
+                    handleAuthorizationState(result)
+                }
+            } catch (e: Exception) {
+                android.util.Log.e("AuthRepository", "Error handling GetAuthorizationState result", e)
             }
         }
     }
@@ -87,6 +99,7 @@ class AuthRepository @Inject constructor(
                 sendTdlibParameters()
             }
             is TdApi.AuthorizationStateWaitPhoneNumber -> {
+                tdlibLockRetryCount.set(0)
                 runCatching { secureSettings.saveBoolean("active_provider_telegram", false) }
                 if (!isLoggingOut.get()) {
                     _authState.value = AuthState.Unauthenticated
@@ -99,8 +112,11 @@ class AuthRepository @Inject constructor(
                 _authState.value = AuthState.WaitingForPassword
             }
             is TdApi.AuthorizationStateReady -> {
+                tdlibLockRetryCount.set(0)
                 runCatching { secureSettings.saveBoolean("active_provider_telegram", true) }
                 _authState.value = AuthState.Authenticated
+                // H13: apply saved cache limits once TDLib is genuinely ready.
+                settingsRepository.applyCacheSettingsOnTdlibReady()
             }
             is TdApi.AuthorizationStateWaitOtherDeviceConfirmation -> {
                 // H24: the user must confirm on another device; TDLib
@@ -137,8 +153,12 @@ class AuthRepository @Inject constructor(
                     scope.launch {
                         if (telegramClient.recreateClient()) {
                             telegramClient.send(TdApi.GetAuthorizationState()) { result ->
-                                if (result is TdApi.AuthorizationState) {
-                                    handleAuthorizationState(result)
+                                try {
+                                    if (result is TdApi.AuthorizationState) {
+                                        handleAuthorizationState(result)
+                                    }
+                                } catch (e: Exception) {
+                                    android.util.Log.e("AuthRepository", "Error handling GetAuthorizationState after recreate", e)
                                 }
                             }
                         }
@@ -155,50 +175,77 @@ class AuthRepository @Inject constructor(
     }
 
     fun sendTdlibParameters() {
-        // No shared/default credentials: every user must use their own API
-        // ID / API hash from https://my.telegram.org (entered on the login
-        // screen or in Settings). Previously a hardcoded fallback credential
-        // was used for every install, which shared one Telegram app identity
-        // across all users and could be revoked or abused.
-        // Users who already logged in keep working: their own credentials
-        // were saved with saveApiCredentials() and are read back here.
-        val apiId = secureSettings.getInt("api_id", 0)
-        val apiHash = secureSettings.getString("api_hash", "")?.takeIf { it.isNotBlank() }
-        if (apiId == 0 || apiHash == null) {
-            android.util.Log.e(
-                "AuthRepository",
-                "Telegram API credentials are not configured; waiting for the user to enter their own API ID and API hash"
-            )
-            // No credentials yet: this is the normal first-run state, not
-            // an error. Emit Unauthenticated so the login screen shows
-            // the API ID / API hash setup form. Emitting Error here left
-            // new users stuck on an infinite spinner: LoginViewModel
-            // never leaves LoginUiState.Loading on Error.
-            if (!isLoggingOut.get()) {
-                _authState.value = AuthState.Unauthenticated
+        if (!isSendingTdlibParameters.compareAndSet(false, true)) return
+        var dispatched = false
+        try {
+            // No shared/default credentials: every user must use their own API
+            // ID / API hash from https://my.telegram.org (entered on the login
+            // screen or in Settings). Previously a hardcoded fallback credential
+            // was used for every install, which shared one Telegram app identity
+            // across all users and could be revoked or abused.
+            // Users who already logged in keep working: their own credentials
+            // were saved with saveApiCredentials() and are read back here.
+            val apiId = secureSettings.getInt("api_id", 0)
+            val apiHash = secureSettings.getString("api_hash", "")?.takeIf { it.isNotBlank() }
+            if (apiId == 0 || apiHash == null) {
+                android.util.Log.e(
+                    "AuthRepository",
+                    "Telegram API credentials are not configured; waiting for the user to enter their own API ID and API hash"
+                )
+                // No credentials yet: this is the normal first-run state, not
+                // an error. Emit Unauthenticated so the login screen shows
+                // the API ID / API hash setup form. Emitting Error here left
+                // new users stuck on an infinite spinner: LoginViewModel
+                // never leaves LoginUiState.Loading on Error.
+                if (!isLoggingOut.get()) {
+                    _authState.value = AuthState.Unauthenticated
+                }
+                return
             }
-            return
-        }
 
-        // H4: if the TDLib client was closed, recreate it before sending parameters.
-        if (!telegramClient.isClientAlive() || _tdAuthState.value is TdApi.AuthorizationStateClosed) {
-            telegramClient.recreateClient()
-        }
+            // H4: if the TDLib client was closed, recreate it before sending parameters.
+            if (!telegramClient.isClientAlive() || _tdAuthState.value is TdApi.AuthorizationStateClosed) {
+                telegramClient.recreateClient()
+            }
 
-        val params = TdApi.SetTdlibParameters().apply {
-            databaseDirectory = "${context.filesDir.absolutePath}/tdlib"
-            useMessageDatabase = true
-            useSecretChats = true
-            this.apiId = apiId
-            this.apiHash = apiHash
-            systemLanguageCode = "en"
-            deviceModel = android.os.Build.MODEL ?: "Android"
-            systemVersion = android.os.Build.VERSION.RELEASE ?: "1.0"
-            applicationVersion = "2.0"
-            // Encrypt the TDLib database (see resolveTdlibEncryptionKey).
-            databaseEncryptionKey = resolveTdlibEncryptionKey()
+            val params = TdApi.SetTdlibParameters().apply {
+                databaseDirectory = "${context.filesDir.absolutePath}/tdlib"
+                useMessageDatabase = true
+                useSecretChats = true
+                this.apiId = apiId
+                this.apiHash = apiHash
+                systemLanguageCode = "en"
+                deviceModel = android.os.Build.MODEL ?: "Android"
+                systemVersion = android.os.Build.VERSION.RELEASE ?: "1.0"
+                applicationVersion = "2.0"
+                // Encrypt the TDLib database (see resolveTdlibEncryptionKey).
+                databaseEncryptionKey = resolveTdlibEncryptionKey()
+            }
+            dispatched = true
+            telegramClient.send(params) { result ->
+                isSendingTdlibParameters.set(false)
+                if (result is TdApi.Error) {
+                    android.util.Log.e(
+                        "AuthRepository",
+                        "SetTdlibParameters failed (${result.code}): ${result.message}"
+                    )
+                    val msg = result.message ?: ""
+                    if (msg.contains("lock", ignoreCase = true) && tdlibLockRetryCount.incrementAndGet() <= 3) {
+                        val attempt = tdlibLockRetryCount.get()
+                        scope.launch {
+                            delay(500L * attempt)
+                            sendTdlibParameters()
+                        }
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            android.util.Log.e("AuthRepository", "Unexpected error preparing SetTdlibParameters", e)
+        } finally {
+            if (!dispatched) {
+                isSendingTdlibParameters.set(false)
+            }
         }
-        telegramClient.send(params) { _ -> }
     }
 
     /**
@@ -321,8 +368,12 @@ class AuthRepository @Inject constructor(
                     _tdAuthState.value = null
                     if (telegramClient.recreateClient()) {
                         telegramClient.send(TdApi.GetAuthorizationState()) { result ->
-                            if (result is TdApi.AuthorizationState) {
-                                handleAuthorizationState(result)
+                            try {
+                                if (result is TdApi.AuthorizationState) {
+                                    handleAuthorizationState(result)
+                                }
+                            } catch (e: Exception) {
+                                android.util.Log.e("AuthRepository", "Error handling GetAuthorizationState after logout recreate", e)
                             }
                         }
                         // Give the fresh TDLib client a brief window to receive

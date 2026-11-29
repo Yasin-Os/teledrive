@@ -5,6 +5,7 @@ import android.util.Log
 import com.awd.teledrive.data.remote.TelegramClient
 import com.awd.teledrive.data.secure.SecureSettings
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -14,6 +15,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import org.drinkless.tdlib.TdApi
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -31,15 +33,19 @@ class SettingsRepository @Inject constructor(
     )
 
     // H13/M31: disk-touching cache work runs here, never on the main thread.
-    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-
-    init {
-        // H13: the old applyCacheSettings() was only called when the user
-        // re-saved a limit — never at startup. Apply the stored limits once
-        // now, off the main thread (they touch disk and TDLib).
-        ioScope.launch { applyCacheSettings() }
+    // Always attach a CoroutineExceptionHandler so a background failure never
+    // crashes the app process.
+    private val ioExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        Log.e(TAG, "Unhandled error in SettingsRepository IO coroutine", throwable)
     }
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + ioExceptionHandler)
+    private val startupCacheApplied = AtomicBoolean(false)
 
+    // All StateFlow properties MUST be initialized before any coroutine or
+    // startup helper reads them (launching applyCacheSettings() from an init
+    // block above these declarations raced with EncryptedSharedPreferences
+    // reads on the main thread and crashed with NullPointerException on
+    // _cacheSizeLimit.value / _cacheAgeLimit.value).
     private val _cacheSizeLimit = MutableStateFlow(secureSettings.getLong(KEY_CACHE_SIZE_LIMIT, DEFAULT_CACHE_SIZE))
     val cacheSizeLimit = _cacheSizeLimit.asStateFlow()
 
@@ -58,31 +64,76 @@ class SettingsRepository @Inject constructor(
     private val _isAutoBackupEnabled = MutableStateFlow(secureSettings.getBoolean(KEY_AUTO_BACKUP, false))
     val isAutoBackupEnabled = _isAutoBackupEnabled.asStateFlow()
 
+    /**
+     * Re-reads persisted settings after SecureSettings recovers from a
+     * transient startup Keystore failure (mirrors ThemeRepository).
+     */
+    fun reloadFromStorage() {
+        _cacheSizeLimit.value = secureSettings.getLong(KEY_CACHE_SIZE_LIMIT, DEFAULT_CACHE_SIZE)
+        _cacheAgeLimit.value = secureSettings.getInt(KEY_CACHE_AGE_LIMIT, DEFAULT_CACHE_AGE)
+        _isThumbnailAutoDownloadEnabled.value = secureSettings.getBoolean(KEY_THUMBNAIL_AUTO_DOWNLOAD, true)
+        _isBackupWifiOnlyEnabled.value = secureSettings.getBoolean(KEY_BACKUP_WIFI_ONLY, true)
+        _isAutoBackupEnabled.value = secureSettings.getBoolean(KEY_AUTO_BACKUP, false)
+    }
+
+    /**
+     * H13: applies the stored cache limits once after TDLib reaches
+     * AuthorizationStateReady, off the main thread, so OptimizeStorage is
+     * never sent before SetTdlibParameters completes or while fields are
+     * still initializing.
+     */
+    fun applyCacheSettingsOnTdlibReady() {
+        if (!startupCacheApplied.compareAndSet(false, true)) return
+        ioScope.launch {
+            applyCacheSettings()
+        }
+    }
+
     fun setCacheSizeLimit(limitBytes: Long) {
-        secureSettings.saveLong(KEY_CACHE_SIZE_LIMIT, limitBytes)
         _cacheSizeLimit.value = limitBytes
-        applyCacheSettings()
+        try {
+            secureSettings.saveLong(KEY_CACHE_SIZE_LIMIT, limitBytes)
+        } catch (e: IllegalStateException) {
+            Log.w(TAG, "Could not persist cache size limit: secure storage unavailable", e)
+        }
+        ioScope.launch { applyCacheSettings() }
     }
 
     fun setCacheAgeLimit(limitSeconds: Int) {
-        secureSettings.saveInt(KEY_CACHE_AGE_LIMIT, limitSeconds)
         _cacheAgeLimit.value = limitSeconds
-        applyCacheSettings()
+        try {
+            secureSettings.saveInt(KEY_CACHE_AGE_LIMIT, limitSeconds)
+        } catch (e: IllegalStateException) {
+            Log.w(TAG, "Could not persist cache age limit: secure storage unavailable", e)
+        }
+        ioScope.launch { applyCacheSettings() }
     }
 
     fun setThumbnailAutoDownloadEnabled(enabled: Boolean) {
-        secureSettings.saveBoolean(KEY_THUMBNAIL_AUTO_DOWNLOAD, enabled)
         _isThumbnailAutoDownloadEnabled.value = enabled
+        try {
+            secureSettings.saveBoolean(KEY_THUMBNAIL_AUTO_DOWNLOAD, enabled)
+        } catch (e: IllegalStateException) {
+            Log.w(TAG, "Could not persist thumbnail auto-download setting: secure storage unavailable", e)
+        }
     }
 
     fun setBackupWifiOnlyEnabled(enabled: Boolean) {
-        secureSettings.saveBoolean(KEY_BACKUP_WIFI_ONLY, enabled)
         _isBackupWifiOnlyEnabled.value = enabled
+        try {
+            secureSettings.saveBoolean(KEY_BACKUP_WIFI_ONLY, enabled)
+        } catch (e: IllegalStateException) {
+            Log.w(TAG, "Could not persist backup Wi-Fi only setting: secure storage unavailable", e)
+        }
     }
 
     fun setAutoBackupEnabled(enabled: Boolean) {
-        secureSettings.saveBoolean(KEY_AUTO_BACKUP, enabled)
         _isAutoBackupEnabled.value = enabled
+        try {
+            secureSettings.saveBoolean(KEY_AUTO_BACKUP, enabled)
+        } catch (e: IllegalStateException) {
+            Log.w(TAG, "Could not persist auto-backup setting: secure storage unavailable", e)
+        }
     }
 
     /**
@@ -111,25 +162,30 @@ class SettingsRepository @Inject constructor(
      * value (2^53 - 1). Only runs when a limit is actually set.
      */
     fun applyCacheSettings() {
-        val totalLimit = _cacheSizeLimit.value
-        val ageLimit = _cacheAgeLimit.value
-        if (totalLimit <= 0L && ageLimit <= 0) return
+        try {
+            val totalLimit = _cacheSizeLimit.value
+            val ageLimit = _cacheAgeLimit.value
+            if (totalLimit <= 0L && ageLimit <= 0) return
+            if (!telegramClient.isClientAlive()) return
 
-        telegramClient.send(TdApi.SetOption("use_storage_optimizer", TdApi.OptionValueBoolean(true)))
+            telegramClient.send(TdApi.SetOption("use_storage_optimizer", TdApi.OptionValueBoolean(true)))
 
-        val size = if (totalLimit > 0L) totalLimit else (1L shl 53) - 1
-        val ttl = if (ageLimit > 0) ageLimit else 0
-        telegramClient.send(TdApi.OptimizeStorage(
-            size,
-            ttl,
-            0, // count 0: no count limit
-            0, // immunityDelay 0
-            null, // all file types
-            null, // all chats
-            null, // no excluded chats
-            false, // no need for the deleted-file statistics here
-            0
-        ))
+            val size = if (totalLimit > 0L) totalLimit else (1L shl 53) - 1
+            val ttl = if (ageLimit > 0) ageLimit else 0
+            telegramClient.send(TdApi.OptimizeStorage(
+                size,
+                ttl,
+                0, // count 0: no count limit
+                0, // immunityDelay 0
+                null, // all file types
+                null, // all chats
+                null, // no excluded chats
+                false, // no need for the deleted-file statistics here
+                0
+            ))
+        } catch (e: Exception) {
+            Log.e(TAG, "applyCacheSettings failed", e)
+        }
     }
 
     fun triggerCacheCheck() {
@@ -249,14 +305,14 @@ class SettingsRepository @Inject constructor(
                             name.startsWith("prev_dec_") || name.startsWith("thumb_")
                     }
                     context.cacheDir.listFiles()?.forEach {
-                        if (it.name != "updates" && it.name != "image_cache" && !keepUploadTemp(it.name)) it.deleteRecursively()
+                        if (it.name != "updates" && it.name != "image_cache" && it.name != "image_thumb_cache" && !keepUploadTemp(it.name)) it.deleteRecursively()
                     }
                     context.externalCacheDir?.listFiles()?.forEach {
-                        if (it.name != "updates" && it.name != "image_cache" && !keepUploadTemp(it.name)) it.deleteRecursively()
+                        if (it.name != "updates" && it.name != "image_cache" && it.name != "image_thumb_cache" && !keepUploadTemp(it.name)) it.deleteRecursively()
                     }
-                    Log.d("SettingsRepo", "Android cache contents cleared manually")
+                    Log.d(TAG, "Android cache contents cleared manually")
                 } catch (e: Exception) {
-                    Log.e("SettingsRepo", "Failed to clear Android cache contents", e)
+                    Log.e(TAG, "Failed to clear Android cache contents", e)
                 }
             }
         }
@@ -273,6 +329,7 @@ class SettingsRepository @Inject constructor(
     }
 
     companion object {
+        private const val TAG = "SettingsRepository"
         const val KEY_CACHE_SIZE_LIMIT = "cache_size_limit"
         const val KEY_CACHE_AGE_LIMIT = "cache_age_limit"
         const val KEY_THUMBNAIL_AUTO_DOWNLOAD = "thumbnail_auto_download"

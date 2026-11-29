@@ -1,6 +1,7 @@
 package com.awd.teledrive
 
 import android.app.Application
+import android.util.Log
 import coil.ImageLoader
 import coil.ImageLoaderFactory
 import coil.decode.VideoFrameDecoder
@@ -16,6 +17,10 @@ import dagger.hilt.components.SingletonComponent
 
 @HiltAndroidApp
 class TeleDriveApplication : Application(), ImageLoaderFactory {
+    companion object {
+        private const val TAG = "TeleDriveApplication"
+    }
+
     @EntryPoint
     @InstallIn(SingletonComponent::class)
     interface CoreRefreshEntryPoint {
@@ -32,6 +37,7 @@ class TeleDriveApplication : Application(), ImageLoaderFactory {
                 .workerManager()
                 .scheduleCoreRefresh()
         } catch (e: Exception) {
+            Log.w(TAG, "Failed to schedule core refresh in Application.onCreate", e)
         }
     }
 
@@ -49,10 +55,14 @@ class TeleDriveApplication : Application(), ImageLoaderFactory {
             }
             .diskCachePolicy(CachePolicy.ENABLED)
             .diskCache {
-                DiskCache.Builder()
-                    .directory(cacheDir.resolve("image_thumb_cache"))
-                    .maxSizeBytes(120L * 1024L * 1024L)
-                    .build()
+                runCatching {
+                    DiskCache.Builder()
+                        .directory(cacheDir.resolve("image_thumb_cache"))
+                        .maxSizeBytes(120L * 1024L * 1024L)
+                        .build()
+                }.onFailure { e ->
+                    Log.w(TAG, "Coil disk cache initialization failed; continuing with memory cache only", e)
+                }.getOrNull()
             }
             .allowHardware(true)
             .crossfade(120)

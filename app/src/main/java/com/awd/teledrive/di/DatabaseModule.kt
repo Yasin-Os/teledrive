@@ -54,6 +54,11 @@ object DatabaseModule {
             // Room created the file but never initialised it: nothing to migrate.
             deleteDatabaseFiles(plainFile)
         }
+        if (encryptedFile.exists() && encryptedFile.length() == 0L) {
+            // An interrupted first launch left an empty 0-byte encrypted DB file:
+            // remove it so Room initialises it cleanly instead of repair mistaking it.
+            deleteDatabaseFiles(encryptedFile)
+        }
 
         if (!sqlcipherAvailable) {
             // No SQLCipher, no encrypted database — but the legacy plaintext
@@ -114,6 +119,9 @@ object DatabaseModule {
         var lastError: Exception? = null
         repeat(3) { attempt ->
             try {
+                if (!secureSettings.isSecureStorageAvailable) {
+                    secureSettings.retryInitialization()
+                }
                 return secureSettings.getOrCreateDatabasePassphrase()
             } catch (e: Exception) {
                 lastError = e
@@ -160,17 +168,10 @@ object DatabaseModule {
 
     /**
      * Infers a Room schema version from the tables/columns/indexes present,
-     * for databases whose user_version was lost. Returns null for
-     * inconsistent schemas (those are left for Room to report loudly).
+     * for databases whose user_version was lost. Returns null for empty or
+     * inconsistent schemas (those are left for Room to handle/report).
      */
     private fun inferSchemaVersion(db: SQLiteDatabase): Int? {
-        val hasContentHash = db.rawQuery("PRAGMA table_info(drive_items)", null).use { cursor ->
-            var found = false
-            while (cursor.moveToNext()) {
-                if (cursor.getString(1) == "contentHash") found = true
-            }
-            found
-        }
         fun tableExists(name: String): Boolean {
             db.rawQuery(
                 "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?",
@@ -188,6 +189,18 @@ object DatabaseModule {
                 if (cursor.moveToFirst()) return cursor.getLong(0) > 0
             }
             return false
+        }
+        // An empty/uninitialised DB has no drive_items table yet — never tag it
+        // as v5, or Room will run MIGRATION_5_6 and crash with "no such table".
+        if (!tableExists("drive_items")) {
+            return null
+        }
+        val hasContentHash = db.rawQuery("PRAGMA table_info(drive_items)", null).use { cursor ->
+            var found = false
+            while (cursor.moveToNext()) {
+                if (cursor.getString(1) == "contentHash") found = true
+            }
+            found
         }
         val hasFileHashes = tableExists("file_hashes")
         val hasFts = tableExists("drive_items_fts") &&

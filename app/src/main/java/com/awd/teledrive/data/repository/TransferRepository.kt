@@ -19,6 +19,7 @@ import com.awd.teledrive.data.remote.TelegramClient
 import com.awd.teledrive.data.secure.SecureSettings
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
@@ -58,7 +59,10 @@ class TransferRepository @Inject constructor(
         const val CANCELLED = "Cancelled"
     }
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        Log.e("TransferRepo", "Unhandled error in TransferRepository coroutine", throwable)
+    }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
 
     // আপলোড ৩টি প্যারালাল স্ট্রিমে এবং ডাউনলোড সুপার ফাস্ট করতে ৪টি প্যারালাল স্ট্রিম দেওয়া হয়েছে
     private val uploadSemaphore = Semaphore(3)
