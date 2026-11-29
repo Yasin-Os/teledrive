@@ -177,6 +177,7 @@
     <string name="large_file_message">The file \"%s\" is over 2GB. All file types (Video, ZIP, etc.) are supported, but must be split into parts to be uploaded. Continue?</string>
     <string name="all_transfers_completed">All transfers completed</string>
     <string name="transferring_count">Transferring %d files</string>
+    <string name="transfer_stalled_retrying">Transfer stuck — retrying…</string>
     <string name="downloading_count">Downloading %d files</string>
     <string name="uploading_count">Uploading %d files</string>
     <string name="cancel_all">Cancel All</string>
