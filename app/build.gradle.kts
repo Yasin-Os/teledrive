@@ -135,6 +135,14 @@ android {
             excludes += "META-INF/NOTICE*"
             excludes += "META-INF/ASL2.0"
             excludes += "META-INF/*.kotlin_module"
+            // JNA-র ডেস্কটপ প্ল্যাটফর্মের নেটিভ লাইব্রেরি (AIX/Windows/macOS)
+            // APK-তে ঢুকে ~2.2 MB নেয়, কিন্তু Android-এ এগুলো কখনো লোড হয়
+            // না — v2.0.303 APK-তে কোনো android JNA dispatch লাইব্রেরিও নেই।
+            // শুধু ডেস্কটপ প্ল্যাটফর্মগুলো বাদ দেওয়া হলো; ভবিষ্যতে android-এর
+            // JNA ফাইল এলে সেটা থাকবে।
+            excludes += "com/sun/jna/aix-*/**"
+            excludes += "com/sun/jna/darwin-*/**"
+            excludes += "com/sun/jna/win32-*/**"
         }
     }
 }
