@@ -583,7 +583,7 @@
     <string name="live_background_hint">Subtle animation behind your files. Pauses while scrolling and in Battery Saver.</string>
     <string name="theme_clouds">Clouds</string>
     <string name="theme_aurora">Aurora</string>
-    <string name="theme_starry_night">Starry Night</string>
+    <string name="theme_starry_night">Stars</string>
     <string name="theme_waves">Waves</string>
     <string name="theme_minimal">Minimal</string>
 </resources>
