@@ -5,6 +5,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.lifecycle.ViewModel
 import com.awd.teledrive.data.secure.SecureSettings
+import com.awd.teledrive.ui.livebg.LiveTheme
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -27,6 +28,7 @@ class ThemeRepository @Inject constructor(
         const val KEY_THEME_MODE_KEY = "theme_mode_key"
         const val KEY_THEME_MODE = "theme_mode"
         const val KEY_THEME_COLOR = "theme_color"
+        const val KEY_LIVE_BACKGROUND_THEME = "live_background_theme"
         const val MODE_SYSTEM = "system"
         const val MODE_SET = "set"
         const val DEFAULT_THEME_COLOR_ARGB = 0xFF24A1DE.toInt()
@@ -50,6 +52,9 @@ class ThemeRepository @Inject constructor(
     private val _themeColor = MutableStateFlow(readThemeColorFromStorage())
     val themeColor: StateFlow<Color> = _themeColor.asStateFlow()
 
+    private val _liveTheme = MutableStateFlow(readLiveThemeFromStorage())
+    val liveTheme: StateFlow<LiveTheme> = _liveTheme.asStateFlow()
+
     private fun readDarkModeFromStorage(): Boolean? {
         return resolveDarkModePreference(
             modeKey = secureSettings.getString(KEY_THEME_MODE_KEY),
@@ -61,10 +66,15 @@ class ThemeRepository @Inject constructor(
         return Color(secureSettings.getInt(KEY_THEME_COLOR, DEFAULT_THEME_COLOR_ARGB))
     }
 
+    private fun readLiveThemeFromStorage(): LiveTheme {
+        return LiveTheme.fromId(secureSettings.getString(KEY_LIVE_BACKGROUND_THEME))
+    }
+
     /** Re-reads saved theme preferences after SecureSettings recovers from a startup failure. */
     fun reloadFromStorage() {
         _isDarkMode.value = readDarkModeFromStorage()
         _themeColor.value = readThemeColorFromStorage()
+        _liveTheme.value = readLiveThemeFromStorage()
     }
 
     fun setDarkMode(enabled: Boolean?) {
@@ -89,6 +99,15 @@ class ThemeRepository @Inject constructor(
             Log.w(TAG, "Could not persist theme color preference: secure storage unavailable", e)
         }
     }
+
+    fun setLiveTheme(theme: LiveTheme) {
+        _liveTheme.value = theme
+        try {
+            secureSettings.saveString(KEY_LIVE_BACKGROUND_THEME, theme.id)
+        } catch (e: IllegalStateException) {
+            Log.w(TAG, "Could not persist live background theme: secure storage unavailable", e)
+        }
+    }
 }
 
 @HiltViewModel
@@ -97,6 +116,7 @@ class ThemeViewModel @Inject constructor(
 ) : ViewModel() {
     val isDarkMode: StateFlow<Boolean?> = themeRepository.isDarkMode
     val themeColor: StateFlow<Color> = themeRepository.themeColor
+    val liveTheme: StateFlow<LiveTheme> = themeRepository.liveTheme
 
     fun setDarkMode(enabled: Boolean?) {
         themeRepository.setDarkMode(enabled)
@@ -104,5 +124,9 @@ class ThemeViewModel @Inject constructor(
 
     fun setThemeColor(color: Color) {
         themeRepository.setThemeColor(color)
+    }
+
+    fun setLiveTheme(theme: LiveTheme) {
+        themeRepository.setLiveTheme(theme)
     }
 }
