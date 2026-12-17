@@ -583,7 +583,7 @@
     <string name="live_background_hint">ফাইলের পেছনে হালকা অ্যানিমেশন। স্ক্রল করার সময় ও ব্যাটারি সেভারে থেমে থাকে।</string>
     <string name="theme_clouds">মেঘ</string>
     <string name="theme_aurora">অরোরা</string>
-    <string name="theme_starry_night">তারাভরা রাত</string>
+    <string name="theme_starry_night">তারা</string>
     <string name="theme_waves">ঢেউ</string>
     <string name="theme_minimal">মিনিমাল</string>
 </resources>
