@@ -27,6 +27,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
@@ -40,6 +41,7 @@ import androidx.navigation.navArgument
 import com.awd.teledrive.R
 import com.awd.teledrive.data.repository.DriveRepository
 import com.awd.teledrive.domain.model.DriveItem
+import com.awd.teledrive.ui.livebg.SuppressLiveBackground
 import com.awd.teledrive.ui.screens.auth.ApiCredentialsWebViewScreen
 import com.awd.teledrive.ui.screens.auth.LoginScreen
 import com.awd.teledrive.ui.screens.home.HomeScreen
@@ -238,6 +240,7 @@ fun NavGraph(
     }
 
     Scaffold(
+        containerColor = Color.Transparent,
         bottomBar = {
             if (shouldShowBottomBar) {
                 NavigationBar {
@@ -289,6 +292,7 @@ fun NavGraph(
             )
         ) {
             composable(Screen.Security.route) {
+                SuppressLiveBackground()
                 MasterPasswordScreen(
                     onSuccess = {
                         navController.navigate(Screen.Home.route) {
@@ -299,6 +303,7 @@ fun NavGraph(
                 )
             }
             composable(Screen.Login.route) {
+                SuppressLiveBackground()
                 LoginScreen(
                     onLoginSuccess = {
                         val nextRoute = if (securityViewModel.isLocked.value) Screen.Security.route else Screen.Home.route
@@ -316,6 +321,7 @@ fun NavGraph(
                 )
             }
             composable(Screen.ApiCredentialsWebView.route) {
+                SuppressLiveBackground()
                 ApiCredentialsWebViewScreen(
                     onClose = {
                         if (navController.currentDestination?.route == Screen.ApiCredentialsWebView.route) {
@@ -400,6 +406,7 @@ fun NavGraph(
                 LogsScreen(onBack = { navController.popBackStack() })
             }
             composable(Screen.SecureStorage.route) {
+                SuppressLiveBackground()
                 val isPinSet by securityViewModel.isSafeFolderPinSet.collectAsState()
                 val isLockEnabled by securityViewModel.isSafeFolderLockEnabled.collectAsState()
                 val isVaultUnlocked by securityViewModel.isSecureModeActive.collectAsState()
@@ -440,6 +447,7 @@ fun NavGraph(
                     navArgument("virtualParentId") { type = NavType.StringType; defaultValue = "0" }
                 )
             ) {
+                SuppressLiveBackground()
                 PreviewScreen(
                     onBack = { navController.popBackStack() },
                     onOpenPlayer = openVideoPlayer,
@@ -452,6 +460,7 @@ fun NavGraph(
                 arguments = listOf(navArgument("path") { type = NavType.StringType }),
                 popExitTransition = { ExitTransition.None }
             ) { backStackEntry ->
+                SuppressLiveBackground()
                 val path = backStackEntry.arguments?.getString("path") ?: ""
                 VideoPlayerScreen(
                     url = path,
@@ -466,6 +475,7 @@ fun NavGraph(
                 route = Screen.PdfViewer.route,
                 arguments = listOf(navArgument("path") { type = NavType.StringType })
             ) { backStackEntry ->
+                SuppressLiveBackground()
                 val path = backStackEntry.arguments?.getString("path") ?: ""
                 PdfViewerScreen(filePath = path, onBack = { navController.popBackStack() })
             }
@@ -473,6 +483,7 @@ fun NavGraph(
                 route = Screen.TextViewer.route,
                 arguments = listOf(navArgument("path") { type = NavType.StringType })
             ) { backStackEntry ->
+                SuppressLiveBackground()
                 val path = backStackEntry.arguments?.getString("path") ?: ""
                 TextViewerScreen(filePath = path, onBack = { navController.popBackStack() })
             }
