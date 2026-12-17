@@ -68,6 +68,7 @@ fun LogsScreen(onBack: () -> Unit) {
     val displayLogs = if (logLines.isNotEmpty()) logLines else appLogs
 
     Scaffold(
+        containerColor = Color.Transparent,
         topBar = {
             TopAppBar(
                 title = { Text(stringResource(R.string.logs_title)) },
