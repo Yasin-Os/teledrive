@@ -62,6 +62,7 @@ fun StorageAnalyzerScreen(
     val internalCacheSize by viewModel.internalCacheSize.collectAsState()
 
     Scaffold(
+        containerColor = Color.Transparent,
         topBar = {
             TopAppBar(
                 title = { Text(stringResource(R.string.storage_analyzer)) },
