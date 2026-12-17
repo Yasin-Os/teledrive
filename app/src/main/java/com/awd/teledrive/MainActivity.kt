@@ -112,6 +112,7 @@ import com.awd.teledrive.data.repository.UpdateRepository
 import com.awd.teledrive.data.repository.UpdateState
 import com.awd.teledrive.data.secure.SecureSettings
 import com.awd.teledrive.data.worker.TeleDriveWorkerManager
+import com.awd.teledrive.ui.livebg.LiveBackgroundHost
 import com.awd.teledrive.ui.navigation.NavGraph
 import com.awd.teledrive.ui.screens.security.SecurityViewModel
 import com.awd.teledrive.ui.theme.TeledriveTheme
@@ -370,6 +371,7 @@ class MainActivity : AppCompatActivity() {
 
             val isDarkModePref by themeViewModel.isDarkMode.collectAsState()
             val themeColor by themeViewModel.themeColor.collectAsState()
+            val liveTheme by themeViewModel.liveTheme.collectAsState()
             val updateState by updateRepository.updateState.collectAsState()
             val isBannerHidden by updateRepository.isDownloadMinimized.collectAsState()
             val storageState by _storageState.collectAsState()
@@ -417,13 +419,15 @@ class MainActivity : AppCompatActivity() {
                                     is StorageInitState.Ready -> {
                                         hasEnteredMainContent.set(true)
                                         val navController = rememberNavController()
-                                        NavGraph(
-                                            navController = navController,
-                                            securityViewModel = securityViewModel,
-                                            onSensitiveScreenChanged = { secure ->
-                                                setWindowSecure(secure)
-                                            }
-                                        )
+                                        LiveBackgroundHost(theme = liveTheme) {
+                                            NavGraph(
+                                                navController = navController,
+                                                securityViewModel = securityViewModel,
+                                                onSensitiveScreenChanged = { secure ->
+                                                    setWindowSecure(secure)
+                                                }
+                                            )
+                                        }
                                     }
                                     is StorageInitState.Checking -> {
                                         SecureStorageCheckingScreen()
