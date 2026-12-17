@@ -110,6 +110,8 @@ import com.awd.teledrive.data.model.GitHubRelease
 import com.awd.teledrive.data.repository.SettingsRepository
 import com.awd.teledrive.data.repository.UpdateState
 import com.awd.teledrive.domain.model.CloudBackup
+import com.awd.teledrive.ui.livebg.LiveBackgroundPicker
+import com.awd.teledrive.ui.livebg.LiveTheme
 import com.awd.teledrive.ui.screens.home.HomeViewModel
 import com.awd.teledrive.ui.screens.security.SecurityViewModel
 import com.awd.teledrive.ui.screens.security.activitySecurityViewModel
@@ -146,6 +148,7 @@ fun SettingsScreen(
 ) {
     val isDarkMode by themeViewModel.isDarkMode.collectAsState()
     val themeColor by themeViewModel.themeColor.collectAsState()
+    val liveTheme by themeViewModel.liveTheme.collectAsState()
     val isSecurityEnabled by securityViewModel.isSecurityEnabled.collectAsState()
     val isAppPinSet by securityViewModel.isPasswordSet.collectAsState()
     val isBiometricEnabled by securityViewModel.isBiometricEnabled.collectAsState()
@@ -182,6 +185,7 @@ fun SettingsScreen(
     SettingsContent(
         isDarkMode = isDarkMode ?: isSystemInDarkTheme(),
         themeColor = themeColor,
+        liveTheme = liveTheme,
         isSecurityEnabled = isSecurityEnabled,
         isAppPinSet = isAppPinSet,
         isBiometricEnabled = isBiometricEnabled,
@@ -239,6 +243,7 @@ fun SettingsScreen(
         onImportMetadata = viewModel::importMetadata,
         onSetDarkMode = { themeViewModel.setDarkMode(it) },
         onSetThemeColor = { themeViewModel.setThemeColor(it) },
+        onSetLiveTheme = { themeViewModel.setLiveTheme(it) },
         onSetSecurityEnabled = { securityViewModel.setSecurityEnabled(it) },
         onCreateAppPin = { pin -> securityViewModel.setPassword(pin) },
         onChangeAppPin = { oldPin, newPin -> securityViewModel.changeAppLockPin(oldPin, newPin) },
@@ -290,6 +295,7 @@ fun SettingsScreen(
 fun SettingsContent(
     isDarkMode: Boolean,
     themeColor: Color,
+    liveTheme: LiveTheme,
     isSecurityEnabled: Boolean,
     isAppPinSet: Boolean,
     isBiometricEnabled: Boolean,
@@ -328,6 +334,7 @@ fun SettingsContent(
     onImportMetadata: (String) -> Boolean,
     onSetDarkMode: (Boolean) -> Unit,
     onSetThemeColor: (Color) -> Unit,
+    onSetLiveTheme: (LiveTheme) -> Unit,
     onSetSecurityEnabled: (Boolean) -> Unit,
     onCreateAppPin: suspend (String) -> Boolean,
     onChangeAppPin: suspend (String, String) -> Boolean,
@@ -778,6 +785,7 @@ fun SettingsContent(
     }
 
     Scaffold(
+        containerColor = Color.Transparent,
         topBar = {
             CenterAlignedTopAppBar(
                 title = {
@@ -920,6 +928,10 @@ fun SettingsContent(
                 ModernActionBarItem(
                     icon = Icons.Default.Palette, title = stringResource(R.string.accent_color),
                     accentColor = themeColor, onClick = { showThemeColorDialog = true }
+                )
+                LiveBackgroundPicker(
+                    selected = liveTheme,
+                    onSelect = onSetLiveTheme
                 )
                 val downloadPath = if (downloadUri.isNullOrEmpty()) stringResource(R.string.downloads)
                 else Uri.parse(downloadUri).path?.substringAfterLast(':') ?: stringResource(R.string.custom)

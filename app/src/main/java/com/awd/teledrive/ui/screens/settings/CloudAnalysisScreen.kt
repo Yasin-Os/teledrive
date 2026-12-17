@@ -61,6 +61,7 @@ fun CloudAnalysisScreen(
     val cloudStats by viewModel.cloudStats.collectAsState()
 
     Scaffold(
+        containerColor = Color.Transparent,
         topBar = {
             TopAppBar(
                 title = { Text(stringResource(R.string.cloud_analysis)) },

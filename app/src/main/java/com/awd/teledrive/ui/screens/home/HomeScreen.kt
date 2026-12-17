@@ -701,6 +701,7 @@ fun HomeContent(
     }
 
     Scaffold(
+        containerColor = Color.Transparent,
         topBar = {
             when {
                 isSelectionMode -> {

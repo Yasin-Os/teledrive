@@ -122,6 +122,7 @@ fun CacheDetailsScreen(
     }
 
     Scaffold(
+        containerColor = Color.Transparent,
         topBar = {
             TopAppBar(
                 title = { Text(stringResource(R.string.cache_details)) },
