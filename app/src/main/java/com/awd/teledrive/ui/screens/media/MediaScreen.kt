@@ -270,6 +270,7 @@ fun MediaContent(
     }
 
     Scaffold(
+        containerColor = Color.Transparent,
         topBar = {
             if (isSelectionMode) {
                 TopAppBar(
