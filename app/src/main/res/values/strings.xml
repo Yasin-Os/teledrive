@@ -580,7 +580,6 @@
     <string name="video_queue_empty">No other tracks in queue</string>
     <string name="private_media_title">MyCloud Media</string>
     <string name="live_background">Live Background</string>
-    <string name="live_background_hint">Subtle animation behind your files. Pauses while scrolling and in Battery Saver.</string>
     <string name="theme_clouds">Clouds</string>
     <string name="theme_aurora">Aurora</string>
     <string name="theme_starry_night">Stars</string>
