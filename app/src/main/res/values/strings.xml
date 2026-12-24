@@ -585,4 +585,8 @@
     <string name="theme_starry_night">Stars</string>
     <string name="theme_waves">Waves</string>
     <string name="theme_minimal">Minimal</string>
+    <string name="insufficient_space_upload">Not enough free space. This file needs %s of free space to upload.</string>
+    <string name="split_upload_failed">Upload failed: %s. Open Transfers and tap Retry to continue.</string>
+    <string name="split_upload_retry_missing">The prepared parts are missing. Please pick the file again.</string>
+    <string name="upload_prepare_failed">Could not prepare %s for upload.</string>
 </resources>

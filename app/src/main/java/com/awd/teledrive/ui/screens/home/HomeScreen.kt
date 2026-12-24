@@ -87,6 +87,7 @@ import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PlayCircleFilled
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SearchOff
 import androidx.compose.material.icons.filled.Share
@@ -181,7 +182,10 @@ import com.awd.teledrive.ui.theme.FileTypeVideo
 import com.awd.teledrive.ui.theme.SafeFolderBlue
 import com.awd.teledrive.ui.theme.StarredGold
 import com.awd.teledrive.ui.theme.TelegramCloudCyan
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -259,6 +263,9 @@ fun HomeScreen(
         onSetSelectedCategoryFolder = viewModel::setSelectedCategoryFolder,
         onCreateFolder = viewModel::createFolder,
         onUploadFile = viewModel::uploadFile,
+        onUploadLargeFile = viewModel::uploadLargeFile,
+        retryableSplitUploadsFlow = viewModel.retryableSplitUploads,
+        onRetrySplitUpload = viewModel::retrySplitUpload,
         onDeleteItems = viewModel::deleteItems,
         onDownloadFile = viewModel::downloadFile,
         onDownloadFolderContents = viewModel::downloadFolderContents,
@@ -327,6 +334,9 @@ fun HomeContent(
     onSetSelectedCategoryFolder: (String) -> Unit = {},
     onCreateFolder: (String, Boolean, Boolean) -> Unit,
     onUploadFile: (String, String) -> Unit,
+    onUploadLargeFile: (Uri, String, Long) -> Unit = { _, _, _ -> },
+    retryableSplitUploadsFlow: StateFlow<Set<String>> = kotlinx.coroutines.flow.MutableStateFlow(emptySet()),
+    onRetrySplitUpload: (String) -> Unit = {},
     onDeleteItems: (List<DriveItem>) -> Unit,
     onDownloadFile: (Long, Long, String) -> Unit,
     onDownloadFolderContents: (DriveItem.Folder) -> Unit,
@@ -385,7 +395,9 @@ fun HomeContent(
         onPauseTransfer = onPauseTransfer,
         onResumeTransfer = onResumeTransfer,
         onCancelTransfer = onCancelTransfer,
-        onClearCompleted = onClearCompletedTransfers
+        onClearCompleted = onClearCompletedTransfers,
+        retryableSplitUploadsFlow = retryableSplitUploadsFlow,
+        onRetrySplitUpload = onRetrySplitUpload
     )
 
     val isOffline = connectivityStatus == ConnectivityObserver.Status.Unavailable || connectivityStatus == ConnectivityObserver.Status.Lost
@@ -439,8 +451,13 @@ fun HomeContent(
 
     var shareItem by remember { mutableStateOf<DriveItem?>(null) }
     var folderToDownload by remember { mutableStateOf<DriveItem.Folder?>(null) }
-    var largeFileToUpload by remember { mutableStateOf<Pair<File, String>?>(null) }
+    // Large picked files queue for the split-upload confirm dialog.
+    // They are NOT copied into cache first: the repository stream-
+    // splits straight from the Uri (one copy total, not two).
+    var largeFilesToUpload by remember { mutableStateOf<List<Triple<Uri, String, Long>>>(emptyList()) }
     var isPreparingFile by remember { mutableStateOf(false) }
+    var preparingProgress by remember { mutableStateOf(-1f) }
+    var preparingJob by remember { mutableStateOf<Job?>(null) }
     // C3: phone originals waiting for their upload to be confirmed in
     // the cloud list before they may be deleted. In-memory only: if
     // the process dies, the original simply stays on the phone.
@@ -460,52 +477,131 @@ fun HomeContent(
         contract = ActivityResultContracts.GetMultipleContents()
     ) { uris ->
         if (uris.isEmpty()) return@rememberLauncherForActivityResult
-        scope.launch {
+        preparingJob = scope.launch {
             isPreparingFile = true
+            preparingProgress = -1f
             val customPrefs = context.getSharedPreferences("mycloud_custom_prefs", Context.MODE_PRIVATE)
             val shouldDeleteOriginal = customPrefs.getBoolean("delete_after_backup", false)
-
-            withContext(Dispatchers.IO) {
-                uris.forEach { uri ->
-                    val cursor = context.contentResolver.query(uri, null, null, null, null)
-                    val fileName = cursor?.use { c ->
-                        val nameIndex = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                        if (c.moveToFirst() && nameIndex >= 0) c.getString(nameIndex) else null
-                    } ?: "File_${System.currentTimeMillis()}"
-
-                    val tempFile = File(context.cacheDir, "up_${System.nanoTime()}_$fileName")
-                    context.contentResolver.openInputStream(uri)?.use { input ->
-                        FileOutputStream(tempFile).use { output -> input.copyTo(output, bufferSize = 256 * 1024) }
-                    }
-                    // C3: never delete the phone original here — the
-                    // upload has not even started yet. Cancelling the
-                    // >2 GB dialog, a failed copy, no network, or the
-                    // app dying would lose the original forever. Record
-                    // it instead; PendingOriginalDeleteWatcher below
-                    // deletes it only once a matching file shows up in
-                    // the cloud list. An empty copy (openInputStream
-                    // returned null) is never queued: it proves nothing
-                    // was actually read from the original.
-                    val pendingDelete = if (shouldDeleteOriginal && tempFile.exists() && tempFile.length() > 0) {
-                        val alreadyThere = allCloudFilesFlow.value.count { it.name == fileName && it.size == tempFile.length() }
-                        PendingOriginalDelete(uri, fileName, tempFile.length(), alreadyThere)
-                    } else {
-                        null
-                    }
-
-                    withContext(Dispatchers.Main) {
-                        if (pendingDelete != null) {
-                            pendingOriginalDeletes = pendingOriginalDeletes + pendingDelete
+            try {
+                withContext(Dispatchers.IO) {
+                    for (uri in uris) {
+                        ensureActive()
+                        var fileName = "File_${System.currentTimeMillis()}"
+                        var fileSize = -1L
+                        context.contentResolver.query(uri, null, null, null, null)?.use { c ->
+                            val nameIndex = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                            val sizeIndex = c.getColumnIndex(OpenableColumns.SIZE)
+                            if (c.moveToFirst()) {
+                                if (nameIndex >= 0) c.getString(nameIndex)?.let { fileName = it }
+                                if (sizeIndex >= 0 && !c.isNull(sizeIndex)) fileSize = c.getLong(sizeIndex)
+                            }
                         }
-                        if (tempFile.length() > 2000 * 1024 * 1024L) {
-                            largeFileToUpload = tempFile to fileName
+
+                        if (fileSize > FileUtils.MAX_FILE_SIZE) {
+                            // Large file: no cache copy at all. Confirm,
+                            // then the repository stream-splits from the
+                            // Uri into 1900 MiB parts.
+                            val pendingDelete = if (shouldDeleteOriginal) {
+                                val alreadyThere = allCloudFilesFlow.value.count { it.name == fileName && it.size == fileSize }
+                                PendingOriginalDelete(uri, fileName, fileSize, alreadyThere)
+                            } else {
+                                null
+                            }
+                            withContext(Dispatchers.Main) {
+                                if (pendingDelete != null) {
+                                    pendingOriginalDeletes = pendingOriginalDeletes + pendingDelete
+                                }
+                                largeFilesToUpload = largeFilesToUpload + Triple(uri, fileName, fileSize)
+                            }
+                            continue
+                        }
+
+                        // Normal file: copy to cache with visible %
+                        // and cancellation. try/finally below always
+                        // resets the dialog — an IOException used to
+                        // leave the spinner up forever.
+                        val tempFile = File(context.cacheDir, "up_${System.nanoTime()}_$fileName")
+                        try {
+                            val input = context.contentResolver.openInputStream(uri)
+                                ?: throw java.io.IOException("Cannot open picked file")
+                            input.use { stream ->
+                                FileOutputStream(tempFile).use { output ->
+                                    val buffer = ByteArray(1024 * 1024)
+                                    var copied = 0L
+                                    var lastEmitMs = 0L
+                                    while (true) {
+                                        ensureActive()
+                                        val read = stream.read(buffer)
+                                        if (read == -1) break
+                                        output.write(buffer, 0, read)
+                                        copied += read
+                                        if (fileSize > 0) {
+                                            val now = System.currentTimeMillis()
+                                            if (now - lastEmitMs >= 100L) {
+                                                lastEmitMs = now
+                                                val fraction = (copied.toFloat() / fileSize.toFloat()).coerceIn(0f, 1f)
+                                                withContext(Dispatchers.Main) { preparingProgress = fraction }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } catch (e: CancellationException) {
+                            try { tempFile.delete() } catch (_: Exception) {}
+                            throw e
+                        } catch (e: Exception) {
+                            try { tempFile.delete() } catch (_: Exception) {}
+                            withContext(Dispatchers.Main) {
+                                Toast.makeText(context, context.getString(R.string.upload_prepare_failed, fileName), Toast.LENGTH_LONG).show()
+                            }
+                            continue
+                        }
+
+                        // Unknown provider size but the copy turned out
+                        // large: hand the cache file to the normal
+                        // upload path, which split-uploads from it and
+                        // deletes the copy after splitting.
+                        if (tempFile.length() > FileUtils.MAX_FILE_SIZE) {
+                            val pendingDelete = if (shouldDeleteOriginal && tempFile.length() > 0) {
+                                val alreadyThere = allCloudFilesFlow.value.count { it.name == fileName && it.size == tempFile.length() }
+                                PendingOriginalDelete(uri, fileName, tempFile.length(), alreadyThere)
+                            } else {
+                                null
+                            }
+                            withContext(Dispatchers.Main) {
+                                if (pendingDelete != null) {
+                                    pendingOriginalDeletes = pendingOriginalDeletes + pendingDelete
+                                }
+                                onUploadFile(tempFile.absolutePath, fileName)
+                            }
+                            continue
+                        }
+
+                        // C3: never delete the phone original here — the
+                        // upload has not even started yet. Record it;
+                        // PendingOriginalDeleteWatcher deletes it only
+                        // once a matching file shows up in the cloud.
+                        val pendingDelete = if (shouldDeleteOriginal && tempFile.exists() && tempFile.length() > 0) {
+                            val alreadyThere = allCloudFilesFlow.value.count { it.name == fileName && it.size == tempFile.length() }
+                            PendingOriginalDelete(uri, fileName, tempFile.length(), alreadyThere)
                         } else {
+                            null
+                        }
+                        withContext(Dispatchers.Main) {
+                            if (pendingDelete != null) {
+                                pendingOriginalDeletes = pendingOriginalDeletes + pendingDelete
+                            }
                             onUploadFile(tempFile.absolutePath, fileName)
                         }
                     }
                 }
+            } catch (e: CancellationException) {
+                // User cancelled preparing; partial copies were deleted.
+            } finally {
+                isPreparingFile = false
+                preparingProgress = -1f
+                preparingJob = null
             }
-            isPreparingFile = false
         }
     }
 
@@ -527,13 +623,16 @@ fun HomeContent(
         bitmap?.let {
             scope.launch {
                 isPreparingFile = true
-                withContext(Dispatchers.IO) {
-                    val fileName = "IMG_${System.currentTimeMillis()}.jpg"
-                    val file = File(context.cacheDir, fileName)
-                    FileOutputStream(file).use { out -> it.compress(android.graphics.Bitmap.CompressFormat.JPEG, 100, out) }
-                    withContext(Dispatchers.Main) { onUploadFile(file.absolutePath, fileName) }
+                try {
+                    withContext(Dispatchers.IO) {
+                        val fileName = "IMG_${System.currentTimeMillis()}.jpg"
+                        val file = File(context.cacheDir, fileName)
+                        FileOutputStream(file).use { out -> it.compress(android.graphics.Bitmap.CompressFormat.JPEG, 100, out) }
+                        withContext(Dispatchers.Main) { onUploadFile(file.absolutePath, fileName) }
+                    }
+                } finally {
+                    isPreparingFile = false
                 }
-                isPreparingFile = false
             }
         }
     }
@@ -615,35 +714,58 @@ fun HomeContent(
         )
     }
 
-    if (largeFileToUpload != null) {
+    if (largeFilesToUpload.isNotEmpty()) {
+        val (largeUri, largeName, largeSize) = largeFilesToUpload.first()
         AlertDialog(
-            onDismissRequest = { largeFileToUpload = null },
+            onDismissRequest = { largeFilesToUpload = largeFilesToUpload.drop(1) },
             title = { Text(stringResource(R.string.large_file_title)) },
-            text = { Text(stringResource(R.string.large_file_message, largeFileToUpload?.second ?: "")) },
+            text = { Text(stringResource(R.string.large_file_message, largeName)) },
             confirmButton = {
                 Button(onClick = {
-                    largeFileToUpload?.let { (file, name) -> onUploadFile(file.absolutePath, name) }
-                    largeFileToUpload = null
+                    onUploadLargeFile(largeUri, largeName, largeSize)
+                    largeFilesToUpload = largeFilesToUpload.drop(1)
                 }) { Text(stringResource(R.string.confirm)) }
             },
             dismissButton = {
-                TextButton(onClick = { largeFileToUpload = null }) { Text(stringResource(R.string.cancel)) }
+                TextButton(onClick = { largeFilesToUpload = largeFilesToUpload.drop(1) }) {
+                    Text(stringResource(R.string.cancel))
+                }
             }
         )
     }
 
     if (isPreparingFile) {
         AlertDialog(
-            onDismissRequest = {},
+            onDismissRequest = { preparingJob?.cancel() },
             title = { Text(stringResource(R.string.preparing_file)) },
             text = {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    CircularProgressIndicator(modifier = Modifier.size(24.dp))
-                    Spacer(modifier = Modifier.width(16.dp))
-                    Text(stringResource(R.string.copying_to_temp))
+                Column {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(modifier = Modifier.size(24.dp))
+                        Spacer(modifier = Modifier.width(16.dp))
+                        Text(
+                            if (preparingProgress >= 0f) {
+                                stringResource(R.string.copying_to_temp) + " ${(preparingProgress * 100).toInt()}%"
+                            } else {
+                                stringResource(R.string.copying_to_temp)
+                            }
+                        )
+                    }
+                    if (preparingProgress >= 0f) {
+                        Spacer(modifier = Modifier.height(12.dp))
+                        LinearProgressIndicator(
+                            progress = { preparingProgress },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
                 }
             },
-            confirmButton = {}
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { preparingJob?.cancel() }) {
+                    Text(stringResource(R.string.cancel))
+                }
+            }
         )
     }
 
@@ -1104,9 +1226,12 @@ private fun TransferPopups(
     onPauseTransfer: (String) -> Unit,
     onResumeTransfer: (String) -> Unit,
     onCancelTransfer: (String) -> Unit,
-    onClearCompleted: () -> Unit
+    onClearCompleted: () -> Unit,
+    retryableSplitUploadsFlow: StateFlow<Set<String>> = kotlinx.coroutines.flow.MutableStateFlow(emptySet()),
+    onRetrySplitUpload: (String) -> Unit = {}
 ) {
     val transfers by transfersFlow.collectAsState()
+    val retryableSplitUploads by retryableSplitUploadsFlow.collectAsState()
     if (!showUploads && !showDownloads) return
     val uploadTransfers = remember(transfers) { transfers.values.filter { !it.isDownload } }
     val downloadTransfers = remember(transfers) { transfers.values.filter { it.isDownload } }
@@ -1116,7 +1241,9 @@ private fun TransferPopups(
             title = stringResource(R.string.uploads), isDownloadPopup = false, transferList = uploadTransfers,
             onDismiss = onDismissUploads, onPauseTransfer = onPauseTransfer,
             onResumeTransfer = onResumeTransfer, onCancelTransfer = onCancelTransfer,
-            onClearCompleted = onClearCompleted
+            onClearCompleted = onClearCompleted,
+            retryableSplitUploads = retryableSplitUploads,
+            onRetrySplitUpload = onRetrySplitUpload
         )
     }
     if (showDownloads) {
@@ -1333,7 +1460,9 @@ fun TransferPositionedPopup(
     onPauseTransfer: (String) -> Unit,
     onResumeTransfer: (String) -> Unit,
     onCancelTransfer: (String) -> Unit,
-    onClearCompleted: () -> Unit
+    onClearCompleted: () -> Unit,
+    retryableSplitUploads: Set<String> = emptySet(),
+    onRetrySplitUpload: (String) -> Unit = {}
 ) {
     Dialog(
         onDismissRequest = onDismiss,
@@ -1417,14 +1546,26 @@ fun TransferPositionedPopup(
                                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                                 )
                                             }
-                                            IconButton(onClick = {
-                                                if (isPaused) onResumeTransfer(transfer.remoteUniqueId)
-                                                else onPauseTransfer(transfer.remoteUniqueId)
-                                            }) {
-                                                Icon(
-                                                    imageVector = if (isPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
-                                                    contentDescription = null, tint = MaterialTheme.colorScheme.primary
-                                                )
+                                            if (transfer.remoteUniqueId in retryableSplitUploads &&
+                                                transfer.status.startsWith(TransferRepository.Status.FAILED)
+                                            ) {
+                                                IconButton(onClick = { onRetrySplitUpload(transfer.remoteUniqueId) }) {
+                                                    Icon(
+                                                        imageVector = Icons.Default.Refresh,
+                                                        contentDescription = stringResource(R.string.retry),
+                                                        tint = MaterialTheme.colorScheme.primary
+                                                    )
+                                                }
+                                            } else {
+                                                IconButton(onClick = {
+                                                    if (isPaused) onResumeTransfer(transfer.remoteUniqueId)
+                                                    else onPauseTransfer(transfer.remoteUniqueId)
+                                                }) {
+                                                    Icon(
+                                                        imageVector = if (isPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
+                                                        contentDescription = null, tint = MaterialTheme.colorScheme.primary
+                                                    )
+                                                }
                                             }
                                             IconButton(onClick = { onCancelTransfer(transfer.remoteUniqueId) }) {
                                                 Icon(Icons.Default.Close, contentDescription = null, tint = MaterialTheme.colorScheme.error)

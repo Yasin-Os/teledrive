@@ -84,6 +84,120 @@ class TransferRepository @Inject constructor(
     private val lastProgressSize = ConcurrentHashMap<String, Long>()
     private val lastStallRetryAt = ConcurrentHashMap<String, Long>()
 
+    // Large-file (split) uploads run as ONE aggregate transfer entry:
+    // parts upload sequentially and the collector folds the current
+    // part's bytes into the whole-file progress. Without this, parts
+    // appeared as separate same-name entries and a part completing
+    // removed the entry the user was watching.
+    private data class AggregatePartContext(val bytesBefore: Long, val partSize: Long, val totalSize: Long)
+    private val aggregateContexts = ConcurrentHashMap<String, AggregatePartContext>()
+    private val aggregatePartDeferreds = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
+
+    // Cancel/pause/resume hooks registered by DriveRepository: a split
+    // upload must delete its pending Telegram message(s) and stop
+    // sibling parts, and a normal upload's cancel must delete its
+    // pending message too — CancelPreliminaryUploadFile alone left
+    // the message to send later as an orphan.
+    private val cancelCallbacks = ConcurrentHashMap<String, () -> Unit>()
+    private val pauseCallbacks = ConcurrentHashMap<String, () -> Unit>()
+    private val resumeCallbacks = ConcurrentHashMap<String, () -> Unit>()
+
+    fun registerTransferCallbacks(
+        key: String,
+        onCancel: (() -> Unit)? = null,
+        onPause: (() -> Unit)? = null,
+        onResume: (() -> Unit)? = null
+    ) {
+        if (onCancel != null) cancelCallbacks[key] = onCancel
+        if (onPause != null) pauseCallbacks[key] = onPause
+        if (onResume != null) resumeCallbacks[key] = onResume
+    }
+
+    fun unregisterTransferCallbacks(key: String) {
+        cancelCallbacks.remove(key)
+        pauseCallbacks.remove(key)
+        resumeCallbacks.remove(key)
+    }
+
+    /** Starts tracking one part of an aggregate (split) upload. */
+    fun beginAggregatePart(key: String, partPath: String, bytesBefore: Long, partSize: Long, totalSize: Long) {
+        aggregateContexts[key] = AggregatePartContext(bytesBefore, partSize, totalSize)
+        aggregatePartDeferreds[key] = CompletableDeferred()
+        pathToKey[partPath] = key
+        lastProgressAt[key] = System.currentTimeMillis()
+        lastProgressSize[key] = bytesBefore
+        activeMap[key]?.let { current ->
+            val updated = current.copy(
+                status = Status.UPLOADING,
+                totalSize = totalSize,
+                downloadedSize = bytesBefore,
+                progress = if (totalSize > 0) (bytesBefore.toFloat() / totalSize.toFloat()).coerceIn(0f, 0.99f) else 0f,
+                localPath = partPath
+            )
+            activeMap[key] = updated
+            publishState()
+            persistProgress(updated, force = true)
+        }
+    }
+
+    /** Binds the TDLib file id of the part currently uploading. */
+    fun bindAggregatePartFile(key: String, fileId: Int, partPath: String) {
+        if (fileId != 0) fileIdToKey[fileId] = key
+        pathToKey[partPath] = key
+        activeMap[key]?.let { current ->
+            activeMap[key] = current.copy(fileId = if (fileId != 0) fileId else current.fileId, localPath = partPath)
+            publishState()
+        }
+    }
+
+    fun endAggregatePart(key: String) {
+        aggregateContexts.remove(key)
+    }
+
+    /** Completes the part currently uploading as successful. */
+    fun completeAggregatePart(key: String) {
+        aggregatePartDeferreds[key]?.complete(true)
+    }
+
+    /** Fails the part currently uploading (e.g. message send failed). */
+    fun failAggregatePart(key: String) {
+        aggregatePartDeferreds[key]?.complete(false)
+    }
+
+    /**
+     * Waits for the current aggregate part. Progress-based, not a hard
+     * deadline: a throttled non-Premium part can legitimately take
+     * far longer than any fixed timeout, so this only fails after
+     * 10 minutes with zero uploaded-size growth (or cancel/pause,
+     * which complete the deferred as false).
+     */
+    suspend fun waitForAggregatePart(key: String): Boolean {
+        val deferred = aggregatePartDeferreds[key] ?: return false
+        while (true) {
+            val result = withTimeoutOrNull(5_000L) { deferred.await() }
+            if (result != null) return result
+            val entry = activeMap[key] ?: return false
+            if (entry.status == Status.PAUSED || entry.status == Status.FAILED) return false
+            val lastAt = lastProgressAt[key] ?: System.currentTimeMillis()
+            if (System.currentTimeMillis() - lastAt > 10 * 60 * 1000L) return false
+        }
+    }
+
+    /**
+     * Marks a transfer failed but KEEPS its entry visible (with the
+     * progress reached) so the user sees the failure and can retry.
+     * updateTransferManual(FAILED) removes the entry instead, which
+     * made large-upload failures completely invisible.
+     */
+    fun markTransferFailed(key: String, progress: Float, downloadedSize: Long) {
+        val targetId = idMigrationMap[key] ?: key
+        val current = activeMap[targetId] ?: activeMap[key] ?: return
+        val updated = current.copy(progress = progress, status = Status.FAILED, downloadedSize = downloadedSize)
+        activeMap[targetId] = updated
+        publishState()
+        persistProgress(updated, force = true)
+    }
+
     // M34: every Room write for transfers runs through this
     // single-threaded dispatcher, in launch order. Independent
     // scope.launch calls could reorder — a deleteTransfer running
@@ -241,6 +355,40 @@ class TransferRepository @Inject constructor(
                     val progress = if (done) 1.0f else (if (totalSize > 0L) (currentSize.toFloat() / totalSize.toFloat()).coerceIn(0.01f, 0.99f) else 0.01f)
                     val isEffectivelyCompleted = done || (totalSize > 0L && currentSize >= totalSize && (!isDownload || localPath.isNotEmpty()))
 
+                    // Aggregate (split) upload: fold this part's bytes
+                    // into whole-file progress; part completion only
+                    // completes the part waiter, never the entry.
+                    val agg = aggregateContexts[key]
+                    if (agg != null && !isDownload) {
+                        val aggSize = (agg.bytesBefore + currentSize.coerceAtMost(agg.partSize)).coerceAtMost(agg.totalSize)
+                        val prevAgg = lastProgressSize[key] ?: 0L
+                        if (aggSize > prevAgg) {
+                            lastProgressSize[key] = aggSize
+                            lastProgressAt[key] = System.currentTimeMillis()
+                        }
+                        val aggProgress = if (agg.totalSize > 0) (aggSize.toFloat() / agg.totalSize.toFloat()).coerceIn(0f, 0.99f) else 0f
+                        val nowAgg = System.currentTimeMillis()
+                        val lastAgg = lastEmitTime[key] ?: 0L
+                        if (isEffectivelyCompleted || nowAgg - lastAgg >= 80L) {
+                            lastEmitTime[key] = nowAgg
+                            val updatedAgg = currentInfo.copy(
+                                fileId = if (fileId != 0) fileId else currentInfo.fileId,
+                                progress = aggProgress,
+                                status = Status.UPLOADING,
+                                totalSize = agg.totalSize,
+                                downloadedSize = aggSize,
+                                localPath = localPath.ifEmpty { currentInfo.localPath }
+                            )
+                            activeMap[key] = updatedAgg
+                            publishState()
+                            persistProgress(updatedAgg)
+                        }
+                        if (isEffectivelyCompleted) {
+                            aggregatePartDeferreds[key]?.complete(true)
+                        }
+                        return@collect
+                    }
+
                     if (isEffectivelyCompleted) {
                         if (isDownload && localPath.isNotEmpty()) {
                             try {
@@ -300,14 +448,19 @@ class TransferRepository @Inject constructor(
                         if (now - lastAt < 3 * 60 * 1000L) continue
                         val lastRetry = lastStallRetryAt[key] ?: 0L
                         if (now - lastRetry < 3 * 60 * 1000L) continue
+                        // Uploads are NEVER re-issued here: every upload
+                        // is a pending SendMessage, and firing
+                        // PreliminaryUploadFile on the same path created
+                        // a second TDLib file that the collector matched
+                        // to this transfer — completing it early or
+                        // resetting progress, after which cleanup deleted
+                        // the part file TDLib still needed. Stalled
+                        // uploads fail visibly via the progress-based
+                        // waiter (10 min with zero growth) and can be
+                        // retried; downloads still re-issue safely.
+                        if (!info.isDownload) continue
                         lastStallRetryAt[key] = now
-                        if (info.isDownload) {
-                            telegramClient.send(TdApi.DownloadFile(info.fileId, 32, 0, 0, false))
-                        } else {
-                            val path = info.localPath
-                            if (path.isNullOrEmpty() || !File(path).exists()) continue
-                            telegramClient.send(TdApi.PreliminaryUploadFile(TdApi.InputFileLocal(path), TdApi.FileTypeDocument(), 32))
-                        }
+                        telegramClient.send(TdApi.DownloadFile(info.fileId, 32, 0, 0, false))
                         Log.w("TransferRepo", "Stalled transfer re-issued: ${info.fileName} ($key)")
                         withContext(Dispatchers.Main) {
                             Toast.makeText(context, context.getString(R.string.transfer_stalled_retrying), Toast.LENGTH_LONG).show()
@@ -346,6 +499,10 @@ class TransferRepository @Inject constructor(
         startedBlocks.remove(key)
         if (uniqueId.isNotEmpty()) startedBlocks.remove(uniqueId)
         info?.localPath?.let { pathToKey.remove(it) }
+        aggregateContexts.remove(key)
+        if (uniqueId.isNotEmpty()) aggregateContexts.remove(uniqueId)
+        unregisterTransferCallbacks(key)
+        if (uniqueId.isNotEmpty()) unregisterTransferCallbacks(uniqueId)
         lastEmitTime.remove(key)
         lastPersistTime.remove(key)
         if (uniqueId.isNotEmpty()) lastPersistTime.remove(uniqueId)
@@ -585,6 +742,15 @@ class TransferRepository @Inject constructor(
         val targetId = idMigrationMap[uniqueId] ?: uniqueId
         pausedIds.add(targetId)
         val info = activeMap[targetId] ?: return
+        // Split uploads pause through their orchestrator (stop the
+        // current part message, keep sent parts + state for resume).
+        pauseCallbacks[targetId]?.let { callback ->
+            try { callback() } catch (e: Exception) { Log.w("TransferRepo", "pause callback failed", e) }
+            activeMap[targetId] = info.copy(status = Status.PAUSED)
+            publishState()
+            persistProgress(info.copy(status = Status.PAUSED), force = true)
+            return
+        }
         if (info.fileId != 0) {
             if (info.isDownload) {
                 telegramClient.send(TdApi.CancelDownloadFile(info.fileId, false))
@@ -601,6 +767,13 @@ class TransferRepository @Inject constructor(
         val targetId = idMigrationMap[uniqueId] ?: uniqueId
         pausedIds.remove(targetId)
         val info = activeMap[targetId] ?: return
+        resumeCallbacks[targetId]?.let { callback ->
+            activeMap[targetId] = info.copy(status = Status.UPLOADING)
+            publishState()
+            persistProgress(info.copy(status = Status.UPLOADING), force = true)
+            try { callback() } catch (e: Exception) { Log.w("TransferRepo", "resume callback failed", e) }
+            return
+        }
         if (info.isDownload && info.fileId != 0) {
             activeMap[targetId] = info.copy(status = Status.DOWNLOADING)
             publishState()
@@ -639,10 +812,19 @@ class TransferRepository @Inject constructor(
     fun removeTransfer(remoteUniqueId: String) {
         val targetId = idMigrationMap[remoteUniqueId] ?: remoteUniqueId
         pausedIds.remove(targetId)
+        // Discarding a split upload also discards its state, part
+        // files and already-sent part messages (no orphans).
+        cancelCallbacks.remove(targetId)?.let { callback ->
+            try { callback() } catch (e: Exception) { Log.w("TransferRepo", "remove callback failed", e) }
+        }
+        pauseCallbacks.remove(targetId)
+        resumeCallbacks.remove(targetId)
         val info = activeMap[targetId]
-        info?.localPath?.let { path ->
-            val f = File(path)
-            if (f.exists() && path.startsWith(context.cacheDir.absolutePath)) f.delete()
+        if (!targetId.startsWith("split_")) {
+            info?.localPath?.let { path ->
+                val f = File(path)
+                if (f.exists() && path.startsWith(context.cacheDir.absolutePath)) f.delete()
+            }
         }
         completeAndCleanupTransfer(targetId, remoteUniqueId, info?.fileId ?: 0, success = false)
     }
@@ -650,6 +832,15 @@ class TransferRepository @Inject constructor(
     fun cancelTransfer(uniqueId: String) {
         val targetId = idMigrationMap[uniqueId] ?: uniqueId
         pausedIds.remove(targetId)
+        // Delete the pending Telegram message(s) and stop siblings;
+        // CancelPreliminaryUploadFile alone left the message to send
+        // later as an orphan.
+        cancelCallbacks.remove(targetId)?.let { callback ->
+            try { callback() } catch (e: Exception) { Log.w("TransferRepo", "cancel callback failed", e) }
+        }
+        pauseCallbacks.remove(targetId)
+        resumeCallbacks.remove(targetId)
+        aggregatePartDeferreds[targetId]?.complete(false)
         val info = activeMap[targetId]
         if (info != null) {
             if (info.fileId != 0) {
@@ -659,17 +850,22 @@ class TransferRepository @Inject constructor(
                     telegramClient.send(TdApi.CancelPreliminaryUploadFile(info.fileId))
                 }
             }
-            info.localPath?.let { path ->
-                val f = File(path)
-                if (f.exists() && path.startsWith(context.cacheDir.absolutePath)) f.delete()
+            if (!targetId.startsWith("split_")) {
+                info.localPath?.let { path ->
+                    val f = File(path)
+                    if (f.exists() && path.startsWith(context.cacheDir.absolutePath)) f.delete()
+                }
             }
         }
         completeAndCleanupTransfer(targetId, uniqueId, info?.fileId ?: 0, success = false)
     }
 
     fun clearCompleted() {
-        activeMap.entries.removeIf { (_, v) ->
-            v.status == TransferRepository.Status.COMPLETED || v.status == TransferRepository.Status.CANCELLED || v.status == TransferRepository.Status.FAILED
+        activeMap.entries.removeIf { (k, v) ->
+            // Failed split uploads stay: their entry carries the Retry
+            // action and their part files/state are kept for it.
+            !k.startsWith("split_") &&
+            (v.status == TransferRepository.Status.COMPLETED || v.status == TransferRepository.Status.CANCELLED || v.status == TransferRepository.Status.FAILED)
         }
         publishState()
         scope.launch(dbWriteDispatcher) {
@@ -684,12 +880,47 @@ class TransferRepository @Inject constructor(
             return true
         }
         val activeDeferred = deferred ?: completionDeferreds.getOrPut(finalId) { CompletableDeferred() }
-        val result = withTimeoutOrNull(30 * 60 * 1000L) {
-            activeDeferred.await()
-        } ?: false
-        completionDeferreds.remove(finalId)
-        completionDeferreds.remove(remoteUniqueId)
-        return result
+        // Progress-based failure instead of the old hard 30-minute
+        // deadline: a throttled non-Premium upload of a near-2 GB file
+        // legitimately takes longer than 30 minutes, and the deadline
+        // silently killed it. Fail only after 10 minutes with zero
+        // byte growth while actively transferring; queued/paused
+        // transfers wait as long as they need.
+        var missingSince = 0L
+        while (true) {
+            val result = withTimeoutOrNull(5_000L) { activeDeferred.await() }
+            if (result != null) {
+                completionDeferreds.remove(finalId)
+                completionDeferreds.remove(remoteUniqueId)
+                return result
+            }
+            val entry = activeMap[finalId] ?: activeMap[remoteUniqueId]
+                ?: idMigrationMap[remoteUniqueId]?.let { activeMap[it] }
+            if (entry == null) {
+                // Entry gone but deferred not completed: completion
+                // cleanup completes the deferred, so give it a grace
+                // period, then treat as failed rather than hang.
+                if (missingSince == 0L) missingSince = System.currentTimeMillis()
+                if (System.currentTimeMillis() - missingSince > 30_000L) {
+                    completionDeferreds.remove(finalId)
+                    completionDeferreds.remove(remoteUniqueId)
+                    return false
+                }
+                continue
+            }
+            missingSince = 0L
+            if (entry.status == Status.UPLOADING || entry.status == Status.DOWNLOADING) {
+                val lastAt = lastProgressAt[entry.remoteUniqueId]
+                    ?: lastProgressAt[finalId]
+                    ?: lastProgressAt[remoteUniqueId]
+                if (lastAt != null && System.currentTimeMillis() - lastAt > 10 * 60 * 1000L) {
+                    Log.w("TransferRepo", "Transfer failed: no progress for 10 minutes (${entry.fileName})")
+                    completionDeferreds.remove(finalId)
+                    completionDeferreds.remove(remoteUniqueId)
+                    return false
+                }
+            }
+        }
     }
 
     /**
@@ -820,6 +1051,12 @@ class TransferRepository @Inject constructor(
         pausedIds.clear()
         pendingBlocks.clear()
         startedBlocks.clear()
+        aggregateContexts.clear()
+        aggregatePartDeferreds.values.forEach { it.complete(false) }
+        aggregatePartDeferreds.clear()
+        cancelCallbacks.clear()
+        pauseCallbacks.clear()
+        resumeCallbacks.clear()
         lastEmitTime.clear()
         lastPersistTime.clear()
         publishState()

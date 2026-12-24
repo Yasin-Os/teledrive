@@ -14,6 +14,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -46,13 +47,16 @@ fun TransfersScreen(
     viewModel: TransfersViewModel = hiltViewModel()
 ) {
     val transfers by viewModel.transfers.collectAsState()
+    val retryableSplitUploads by viewModel.retryableSplitUploads.collectAsState()
 
     TransfersContent(
         transfers = transfers.values.toList(),
         onBack = onBack,
         onCancelTransfer = viewModel::cancelTransfer,
         onRemoveTransfer = viewModel::removeTransfer,
-        onClearCompleted = viewModel::clearCompleted
+        onClearCompleted = viewModel::clearCompleted,
+        retryableSplitUploads = retryableSplitUploads,
+        onRetrySplitUpload = viewModel::retrySplitUpload
     )
 }
 
@@ -63,7 +67,9 @@ fun TransfersContent(
     onBack: () -> Unit,
     onCancelTransfer: (String) -> Unit,
     onRemoveTransfer: (String) -> Unit,
-    onClearCompleted: () -> Unit
+    onClearCompleted: () -> Unit,
+    retryableSplitUploads: Set<String> = emptySet(),
+    onRetrySplitUpload: (String) -> Unit = {}
 ) {
     Scaffold(
         containerColor = Color.Transparent,
@@ -129,6 +135,17 @@ fun TransfersContent(
                             if (!isTerminal) {
                                 IconButton(onClick = { onCancelTransfer(transfer.remoteUniqueId) }) {
                                     Icon(Icons.Default.Close, contentDescription = stringResource(R.string.cancel))
+                                }
+                            } else if (transfer.remoteUniqueId in retryableSplitUploads) {
+                                // Failed large upload: retry reuses the
+                                // already-sent parts.
+                                androidx.compose.foundation.layout.Row {
+                                    IconButton(onClick = { onRetrySplitUpload(transfer.remoteUniqueId) }) {
+                                        Icon(Icons.Default.Refresh, contentDescription = stringResource(R.string.retry))
+                                    }
+                                    IconButton(onClick = { onRemoveTransfer(transfer.remoteUniqueId) }) {
+                                        Icon(Icons.Default.Delete, contentDescription = stringResource(R.string.delete), tint = MaterialTheme.colorScheme.outline)
+                                    }
                                 }
                             } else {
                                 // Allow individual removal for finished/failed tasks
