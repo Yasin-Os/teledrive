@@ -2662,11 +2662,12 @@ class DriveRepository @Inject constructor(
             if (result is TdApi.Message) {
                 synchronized(state) { state.tempPartIds[index] = result.id }
                 pendingSplitPartTempIds[result.id] = state.groupId to index
-                if (!state.virtualFolderId.isNullOrEmpty() && state.virtualFolderId != "0") {
+                val vfId = state.virtualFolderId
+                if (!vfId.isNullOrEmpty() && vfId != "0") {
                     synchronized(manifestLock) {
                         currentManifest = compactManifest(
                             currentManifest.copy(
-                                fileMappings = currentManifest.fileMappings + (result.id.toString() to state.virtualFolderId),
+                                fileMappings = currentManifest.fileMappings + (result.id.toString() to vfId),
                                 updatedAt = System.currentTimeMillis() / 1000
                             )
                         )
