@@ -7,6 +7,7 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.util.UUID
+import kotlinx.coroutines.ensureActive
 
 object FileUtils {
     // Files larger than this are split before upload. 2000 MiB is
@@ -133,7 +134,7 @@ object FileUtils {
                 fos = FileOutputStream(current)
                 parts.add(current)
                 while (true) {
-                    kotlinx.coroutines.ensureActive()
+                    ensureActive()
                     val read = fis.read(buffer)
                     if (read == -1) break
                     var offset = 0
