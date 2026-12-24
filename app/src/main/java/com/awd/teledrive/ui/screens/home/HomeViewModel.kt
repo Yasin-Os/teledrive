@@ -518,6 +518,19 @@ class HomeViewModel @Inject constructor(
         }
     }
 
+    /** Large picked file: stream-split from the Uri, no cache copy. */
+    fun uploadLargeFile(uri: android.net.Uri, fileName: String, totalSize: Long) {
+        viewModelScope.launch {
+            driveRepository.uploadLargeFileFromUri(uri, fileName, totalSize, _currentVirtualFolderId.value)
+        }
+    }
+
+    val retryableSplitUploads: StateFlow<Set<String>> = driveRepository.retryableSplitUploads
+
+    fun retrySplitUpload(aggregateKey: String) {
+        driveRepository.retrySplitUpload(aggregateKey)
+    }
+
     fun downloadFile(messageId: Long, chatId: Long, fileName: String) {
         viewModelScope.launch {
             driveRepository.downloadFile(messageId, chatId, fileName)
