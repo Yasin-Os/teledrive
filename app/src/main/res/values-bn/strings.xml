@@ -585,4 +585,8 @@
     <string name="theme_starry_night">তারা</string>
     <string name="theme_waves">ঢেউ</string>
     <string name="theme_minimal">মিনিমাল</string>
+    <string name="insufficient_space_upload">ফোনে পর্যাপ্ত ফাঁকা জায়গা নেই। এই ফাইল আপলোডে %s ফাঁকা জায়গা লাগবে।</string>
+    <string name="split_upload_failed">আপলোড ব্যর্থ হয়েছে: %s। ট্রান্সফারে গিয়ে আবার চেষ্টা করুন চাপুন।</string>
+    <string name="split_upload_retry_missing">প্রস্তুত করা অংশগুলো পাওয়া যাচ্ছে না। ফাইলটি আবার বেছে নিন।</string>
+    <string name="upload_prepare_failed">%s ফাইলটি আপলোডের জন্য প্রস্তুত করা যায়নি।</string>
 </resources>
